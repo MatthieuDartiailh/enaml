@@ -245,19 +245,16 @@ Current validation baseline
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 On Python 3.15, the legacy backend passes all 198 valid fixtures.  The
-initial Rust baseline was 42 passed and 156 failed.  After routing
-location-less CPython AST helper nodes through the location-free constructor,
-the Rust baseline is 97 passed and 101 failed: 62 Python and 35 Enaml fixtures
-pass, while 87 Python and 14 Enaml fixtures fail.  The remaining failures
-divide into:
-
-* 5 ``TypeError`` failures, all caused by Enaml ``StorageExpr`` construction;
-* 55 CPython AST comparison failures caused by structural or source-location
-  differences;
-* 39 ``SyntaxError`` failures in parser recognition or lowering, dominated by
-  formatted strings, missing expression statements, pattern matching, and
-  incomplete Enaml/operator constructs;
-* 2 missing pragma-warning failures.
+initial Rust baseline was 42 passed and 156 failed.  The current Rust
+baseline is 135 passed and 63 failed.  Selected focused Rust suites pass
+153 checks, and the compound-statement suite passes 20/20 after tuple-``for``
+target fixes.  The parser crate's valid/invalid corpus and round-trip tests
+are green.  StorageExpr, f-string/t-string lowering, TryStar, match subjects,
+and tuple-for targets have been corrected since the initial Rust baseline.
+The remaining 63 failures are concentrated in pattern
+locations, assignment and statement lowering, T/f-string edge cases, imports,
+type comments/type parameters, Enaml declarations/templates, and several
+structural host-compatibility fields.
 
 Manifest status audit
 ~~~~~~~~~~~~~~~~~~~~
@@ -286,7 +283,7 @@ Evidence layer                   Result
 YAML schema and grammar coverage  All 285 specifications validate
 Rust Rowan valid-corpus parsing   All valid Python and Enaml fixtures round-trip
 Rust Rowan invalid-source handling All 266 Python invalid sources round-trip
-Python AST valid-corpus lowering  97 of 198 fixtures pass on Python 3.15
+Python AST valid-corpus lowering  135 of 198 fixtures pass on Python 3.15
 Python invalid-error parity       275 fail and 6 skip through ``--rust-parser``
 ===============================  ============================================
 
@@ -302,7 +299,7 @@ This separates the apparent discrepancy:
   wrappers and helpers around definitions, arguments, literal displays,
   comparison operators, and patterns.
 * Valid-corpus round-trip success does not justify promotion to
-  ``implemented``: the Python AST layer still fails 101 fixtures, and the
+  ``implemented``: the Python AST layer still fails 63 fixtures, and the
   Python invalid-fixture layer does not yet provide legacy diagnostic parity.
 * A valid fixture passing under ``--rust-parser`` may use an implementation
   recorded under its parent PEG rule.  It is therefore evidence that the
@@ -316,6 +313,21 @@ invalid/recovery test before marking it ``implemented``.  Until that review is
 completed, the 215 unreviewed records remain intentional conservative
 bookkeeping.  They are not a claim that each rule still requires an
 independent parser implementation.
+
+Immediate next steps
+~~~~~~~~~~~~~~~~~~~~
+
+1. Make the remaining 63 valid AST fixtures green, starting with assignment
+   targets, yield/for statements, formatted-string edge cases, pattern
+   locations, and host-compatibility fields.
+2. Make Python invalid-fixture errors match legacy diagnostics; the current
+   baseline is 275 failures.
+3. Audit only the rules reached by those fixes: record parser ownership,
+   Rowan/lowering decisions, and valid/invalid test evidence.
+4. Promote reviewed helper rules in coherent groups rather than creating
+   one-off parser implementations.
+5. Make ``--rust-parser`` the default only after valid and invalid suites are
+   green; retain ``--legacy-parser`` as the comparison oracle.
 
 Address these failure classes in the following order:
 
