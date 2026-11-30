@@ -227,30 +227,167 @@ Exit criteria:
   change;
 * the Python 3.15 additions match the worked examples in this document.
 
-Phase 7: PyO3 AST conversion
-----------------------------
+Phase 7: corpus-driven PyO3 AST conversion
+------------------------------------------
 
-Build conversion only after syntax behavior is stable.  Implement the strict,
-Python-only conversion described in :ref:`lsp_parser_ast_lowering`; no AST
-object should be constructed from unparsed source text, and the LSP must never
-invoke this path.
+Use the existing valid-fixture suite as the primary migration oracle while
+completing parser and lowering behavior together.  Parser recognition and AST
+construction are now sufficiently complete for
+``tests/core/parser/test_valid_files.py --rust-parser`` to identify the exact
+remaining discrepancies.  Keep the legacy parser available as the reference
+implementation until the complete corpus is green on the Rust backend.
+
+Implement the strict, Python-only conversion described in
+:ref:`lsp_parser_ast_lowering`; no AST object should be constructed from
+unparsed source text, and the LSP must never invoke this path.
+
+Current validation baseline
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On Python 3.15, the legacy backend passes all 198 valid fixtures.  The
+initial Rust baseline was 42 passed and 156 failed.  After routing
+location-less CPython AST helper nodes through the location-free constructor,
+the Rust baseline is 97 passed and 101 failed: 62 Python and 35 Enaml fixtures
+pass, while 87 Python and 14 Enaml fixtures fail.  The remaining failures
+divide into:
+
+* 5 ``TypeError`` failures, all caused by Enaml ``StorageExpr`` construction;
+* 55 CPython AST comparison failures caused by structural or source-location
+  differences;
+* 39 ``SyntaxError`` failures in parser recognition or lowering, dominated by
+  formatted strings, missing expression statements, pattern matching, and
+  incomplete Enaml/operator constructs;
+* 2 missing pragma-warning failures.
+
+Manifest status audit
+~~~~~~~~~~~~~~~~~~~~
+
+The 285 YAML specifications and the 198 valid fixtures do not form a
+one-to-one inventory.  The grammar contains wrapper, helper, and recovery
+rules that several Rust parser functions implement together.  For example,
+``comparison`` and one Pratt parser implement the comparison helpers, while
+``primary`` owns attribute, call, and subscription behavior that the PEG
+expresses through several rules.  A fixture that passes may therefore cover
+many rules; a PEG rule can also have alternatives that the passing fixture
+does not exercise.
+
+The current manifest inventory is 43 ``implemented``, 27 ``confirmed``, and
+215 ``needs-review`` specifications.  The unreviewed population is split into
+161 valid-syntax rules and 54 ``invalid_*`` recovery rules.  The manifest is
+schema-valid and complete: the non-strict checker validates all 285
+specifications, but ``implemented`` is a statement about the reviewed
+migration record, not a count of one-to-one Rust functions.
+
+The audit used the available test layers separately:
+
+===============================  ============================================
+Evidence layer                   Result
+===============================  ============================================
+YAML schema and grammar coverage  All 285 specifications validate
+Rust Rowan valid-corpus parsing   All valid Python and Enaml fixtures round-trip
+Rust Rowan invalid-source handling All 266 Python invalid sources round-trip
+Python AST valid-corpus lowering  97 of 198 fixtures pass on Python 3.15
+Python invalid-error parity       275 fail and 6 skip through ``--rust-parser``
+===============================  ============================================
+
+This separates the apparent discrepancy:
+
+* The shared Rust expression, statement, and Enaml parser paths provide
+  substantially broader Rowan coverage than the ``implemented`` count
+  suggests.  A single reviewed semantic rule can subsume numerous PEG helper
+  and list rules.
+* Several ``needs-review`` rules are implementation-covered but do not yet
+  have their own confirmed entry, FIRST/follow-token description, Rowan-node
+  inventory, PyO3 decision, and rule-specific tests.  Examples include grammar
+  wrappers and helpers around definitions, arguments, literal displays,
+  comparison operators, and patterns.
+* Valid-corpus round-trip success does not justify promotion to
+  ``implemented``: the Python AST layer still fails 101 fixtures, and the
+  Python invalid-fixture layer does not yet provide legacy diagnostic parity.
+* A valid fixture passing under ``--rust-parser`` may use an implementation
+  recorded under its parent PEG rule.  It is therefore evidence that the
+  shared implementation deserves review, not automatic evidence that every
+  traversed YAML helper is complete.
+
+Do not promote YAML status merely from a corpus pass count.  Audit a rule from
+the implementation outward, attach a concrete valid fixture and rowan test,
+record which parent entry owns helper behavior, and add or associate a Rust
+invalid/recovery test before marking it ``implemented``.  Until that review is
+completed, the 215 unreviewed records remain intentional conservative
+bookkeeping.  They are not a claim that each rule still requires an
+independent parser implementation.
+
+Address these failure classes in the following order:
+
+1. **Make the AST-constructor contract explicit.** **Completed.**
+   Separate location-bearing expression and statement nodes from location-less
+   module, operator/helper, ``arguments``, ``comprehension``, and ``withitem``
+   nodes.  A constructor API must prevent source-location keywords from being
+   supplied to nodes whose CPython ``_attributes`` does not contain them.
+   The first corpus run found 68 location-keyword failures across
+   ``ast.Expression``, ``ast.arguments``, ``ast.comprehension``, and
+   ``ast.withitem``.  Those nodes now use the location-free constructor; a full
+   rerun produces no ``unexpected keyword argument 'lineno'`` failures.  The
+   55-fixture pass-rate increase also exposed subsequent errors in 13 fixtures
+   that had previously failed during AST construction.
+2. **Repair parser-shaped failures by category.**
+   Start with formatted-string/token boundaries and literal reconstruction,
+   then expression delimiter and postfix recovery, and finally ``match``,
+   ``for``, ``try``/``except*``, and Enaml body cases.  Add a focused regression
+   test for each syntax rule, but use the corpus result as the completion
+   criterion.
+3. **Restore exact Python AST parity.**
+   Resolve structural differences before source-location differences so a
+   broad location bug cannot conceal a wrong AST shape.  Pay particular
+   attention to ``Try`` versus ``TryStar``, argument classification, starred
+   targets and class bases, pattern names, and location ownership.
+4. **Restore Enaml AST and compiler parity.**
+   Fix storage typename selection, operator and template bodies, template
+   instantiations, Enaml function/declaration nodes, and pragma warnings.
+   Every valid fixture must not only parse but compile through
+   ``EnamlCompiler.compile``.
+5. **Repeat the complete differential run after every category.**
+   Do not mark a grammar rule complete from a focused test alone.  New lowering
+   code must reduce the complete-corpus failure set without regressing a
+   passing fixture.
+
+Keep the existing structural comparisons, including source attributes,
+Unicode positions, and Enaml compiler validation.  Narrow focused tests are
+allowed to accelerate iteration, but neither xfails nor weakening AST dumps
+may be used to hide corpus discrepancies.  Normalize only an explicit,
+documented host-version field difference.
+
+The Python 3.15 acceptance commands are::
+
+    pytest tests/core/parser/test_valid_files.py --legacy-parser
+    pytest tests/core/parser/test_valid_files.py --rust-parser
 
 Deliverables:
 
 * a PyO3 conversion entry point for the existing Python parser API;
-* direct construction of current Python ``ast`` and Enaml ``enaml_ast`` objects;
+* direct construction of current Python ``ast`` and Enaml ``enaml_ast``
+  objects through location-aware and location-less constructor paths;
 * operator block synthetic-function construction;
 * template and enamldef validation;
 * target-context validation;
-* literal decoding;
-* runtime-version field adaptation.
+* literal and formatted-string decoding;
+* runtime-version field adaptation;
+* focused regression tests tied to categories from the full-corpus report;
+* a green Rust run of the complete valid-fixture suite.
 
 Exit criteria:
 
+* all 198 valid fixtures pass through ``--rust-parser`` on Python 3.15;
+* all valid Python fixtures are structurally equal to ``ast.parse`` with source
+  attributes included;
+* all valid Enaml fixtures produce the expected Enaml AST and compile with
+  ``EnamlCompiler``;
+* valid Rust-parser runs contain no construction ``TypeError`` and no parser
+  ``SyntaxError``;
+* pragma and other expected warnings remain behaviorally equivalent to the
+  legacy parser;
 * conversion does not expose or mutate Rowan;
 * Python receives no intermediate syntax or neutral AST objects;
-* valid runtime-AST comparison tests continue to pass where a corresponding
-  AST is part of the project's requirements;
 * the LSP continues to use Rowan alone and never calls the PyO3 conversion
   entry point.
 
@@ -295,7 +432,11 @@ The reusable lexer and parser are complete enough to support the LSP when:
   conversion, and test decision before its parser implementation is merged;
 * all expression precedence is data-driven and special cases are documented;
 * all indentation and soft-keyword behavior is explicit;
-* current Python and Enaml valid fixtures parse;
+* all current Python and Enaml valid fixtures pass the
+  ``tests/core/parser/test_valid_files.py --rust-parser`` acceptance run,
+  including Python AST comparison and Enaml compiler validation;
+* the legacy parser remains a green differential oracle until the Rust parser
+  is made the default;
 * invalid input produces stable, lossless trees;
 * Python target versions create diagnostics without changing syntax shape;
 * the Python 3.15 lazy-import and comprehension cases satisfy their worked
