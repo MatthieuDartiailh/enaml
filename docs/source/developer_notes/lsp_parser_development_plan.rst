@@ -264,6 +264,55 @@ Exit criteria:
 * the LSP continues to use Rowan alone and never calls the PyO3 conversion
   entry point.
 
+Phase 7 cleanup: one public parsing entry point
+----------------------------------------------
+
+The partial lowering entry points were useful while grammar slices and AST
+families were being developed independently.  They are now implementation
+scaffolding rather than public parser API: the complete valid-fixture suite
+exercises the same behavior through the full Enaml ``parse`` path.
+
+Perform this cleanup only after the corpus-differential and parser round-trip
+suites are green:
+
+1. Name the full-source Rust API ``parse_enaml_source``. **Completed.**
+2. Export only ``parse_enaml_source`` from ``enaml._rust`` for parser use, and
+   update :mod:`enaml.core.parser` to import that symbol in the Rust backend.
+   **Completed.**
+3. Remove the Rust/PyO3 helpers for expression, assignment, simple-statement,
+   compound-statement, Python-module, and Enaml-only parsing from both
+   ``enaml-ast`` and ``enaml-python``.  No equivalent partial-source API should
+   remain in the extension. **Completed.**
+4. Keep shared internal lowering methods private.  A single public function
+   should own parsing, diagnostic rejection, Rowan-to-AST conversion, and
+   top-level Enaml/Python module grouping. **Completed.**
+5. Delete the temporary ``tests/core/parser/test_rust_ast_*.py`` files once
+   their useful cases are confirmed present in
+   ``tests/core/parser/valid/``.  The canonical Python differential entry
+   point becomes ``test_valid_files.py --rust-parser``; remove the duplicate
+   direct-call assertions rather than retaining a second test API.
+   **Completed.**
+6. Update every migration-rule YAML ``tests.valid_fixtures`` reference that
+   names ``test_rust_ast_*.py`` to point at the corresponding fixture under
+   ``tests/core/parser/valid/`` or at ``test_valid_files.py`` when the rule is
+   covered by the corpus runner rather than one fixture.
+   **Completed.**
+7. Search the repository for removed symbols before deletion is merged.
+   The retired full-source name and all partial helper names must have no remaining
+   Rust, Python, documentation, or manifest references.
+
+Cleanup exit criteria:
+
+* ``enaml._rust.parse_enaml_source(source)`` is the sole Rust parsing export;
+* ``enaml.core.parser.parse`` is the only Python production caller;
+* the obsolete partial entry-point functions are absent from
+  ``enaml-ast`` and ``enaml-python``;
+* no ``test_rust_ast_*.py`` files or manifest references remain;
+* ``test_valid_files.py --rust-parser`` still passes all 198 fixtures;
+* legacy-parser corpus tests, Rowan round-trip tests, and invalid-source tests
+  remain green;
+* strict symbol searches and the migration-spec checker pass.
+
 Phase 8: LSP integration
 -----------------------
 
