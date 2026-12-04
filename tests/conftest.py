@@ -82,6 +82,9 @@ def pytest_configure(config):
     if config.getoption("--legacy-parser"):
         os.environ["ENAML_LEGACY_PARSER"] = "1"
         os.environ.pop("ENAML_RUST_PARSER", None)
+    elif not config.getoption("--rust-parser"):
+        os.environ["ENAML_RUST_PARSER"] = "1"
+        os.environ.pop("ENAML_LEGACY_PARSER", None)
 
 
 @pytest.fixture(scope="session", autouse=True)
