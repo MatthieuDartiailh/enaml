@@ -525,6 +525,9 @@ Operators and references
    * - ``YIELD_EXPR``
      - ``yield_expr`` / ``ast.Yield``
      - ``yield`` and optional expression list.
+   * - ``YIELD_STMT``
+     - ``yield_stmt`` / ``ast.Expr`` wrapping ``yield_expr``
+     - Statement wrapper around a yield expression or yield-from expression.
    * - ``YIELD_FROM_EXPR``
      - yield-from arm / ``ast.YieldFrom``
      - ``yield``, ``from``, and expression.
