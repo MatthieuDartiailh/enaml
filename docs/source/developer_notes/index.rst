@@ -15,6 +15,7 @@ details of the implementation and coding style of the project.
    lsp_parser_grammar_maintenance
    lsp_parser_python_315
    lsp_parser_development_plan
+   lsp_integration_plan
 
 LSP parser design
 -----------------
@@ -34,6 +35,8 @@ parser:
   in comprehensions.
 * :doc:`lsp_parser_development_plan` defines the phased implementation and
   acceptance criteria.
+* :doc:`lsp_integration_plan` breaks LSP server, editor, semantic analysis, and
+  VS Code integration work into independently testable steps.
 
 Python codebase
 ---------------
