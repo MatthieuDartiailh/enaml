@@ -69,7 +69,9 @@ version = "0.1.0"
 dependencies = [
  "enaml-lexer",
  "enaml-parser",
+ "enaml-syntax",
  "lsp-types",
+ "rowan",
  "serde_json",
 ]
 
