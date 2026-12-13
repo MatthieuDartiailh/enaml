@@ -58,6 +58,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "enaml-lsp"
+version = "0.1.0"
+
+[[package]]
 name = "enaml-parser"
 version = "0.1.0"
 dependencies = [
