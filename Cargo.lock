@@ -70,6 +70,7 @@ dependencies = [
  "enaml-lexer",
  "enaml-parser",
  "lsp-types",
+ "serde_json",
 ]
 
 [[package]]
