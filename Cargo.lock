@@ -60,6 +60,10 @@ dependencies = [
 [[package]]
 name = "enaml-lsp"
 version = "0.1.0"
+dependencies = [
+ "enaml-lexer",
+ "enaml-parser",
+]
 
 [[package]]
 name = "enaml-parser"
