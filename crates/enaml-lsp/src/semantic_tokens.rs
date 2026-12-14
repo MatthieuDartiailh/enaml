@@ -336,6 +336,7 @@ pub fn full_semantic_tokens(snapshot: &DocumentSnapshot) -> SemanticTokens {
 mod tests {
     use super::{full_semantic_tokens, semantic_tokens_legend};
     use crate::snapshot::DocumentSnapshot;
+    use std::time::Instant;
 
     fn decode(snapshot: &DocumentSnapshot) -> Vec<(u32, u32, u32, u32, u32)> {
         let tokens = full_semantic_tokens(snapshot);
@@ -407,5 +408,57 @@ mod tests {
         );
         let tokens = full_semantic_tokens(&snapshot);
         assert!(!tokens.data.is_empty());
+    }
+
+    #[test]
+    fn milestone0_performance_gate_for_one_mib_document() {
+        let mut source = String::from("enamldef LargeView(Window):\n");
+        source.push_str("    #");
+        while source.len() < 1024 * 1024 {
+            source.push('#');
+        }
+        source.push_str("    text <<\n");
+        assert!(source.len() >= 1024 * 1024);
+
+        let mut parse_times = Vec::new();
+        let mut token_times = Vec::new();
+        for _ in 0..3 {
+            let started = Instant::now();
+            let snapshot = DocumentSnapshot::new(
+                "file:///tmp/Large.enaml",
+                1,
+                source.clone(),
+            );
+            parse_times.push(started.elapsed());
+
+            let started = Instant::now();
+            let tokens = full_semantic_tokens(&snapshot);
+            token_times.push(started.elapsed());
+            assert!(!tokens.data.is_empty());
+        }
+
+        parse_times.sort();
+        token_times.sort();
+        let parse_median = parse_times[parse_times.len() / 2];
+        let parse_tail = parse_times[(parse_times.len() * 95 / 100).min(parse_times.len() - 1)];
+        let token_median = token_times[token_times.len() / 2];
+        let token_tail = token_times[(token_times.len() * 95 / 100).min(token_times.len() - 1)];
+
+        eprintln!(
+            "M0 benchmark: source={} bytes parse_median={:?} parse_tail={:?} token_median={:?} token_tail={:?}",
+            source.len(),
+            parse_median,
+            parse_tail,
+            token_median,
+            token_tail,
+        );
+        assert!(
+            parse_median.as_millis() < 500 && parse_tail.as_millis() < 500,
+            "open-to-parser-diagnostic gate exceeded: median={parse_median:?} tail={parse_tail:?}"
+        );
+        assert!(
+            token_median.as_millis() < 150 && token_tail.as_millis() < 150,
+            "semantic-token gate exceeded: median={token_median:?} tail={token_tail:?}"
+        );
     }
 }
