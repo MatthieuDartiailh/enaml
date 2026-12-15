@@ -16,6 +16,13 @@ details of the implementation and coding style of the project.
    lsp_parser_python_315
    lsp_parser_development_plan
    lsp_integration_plan
+   lsp_integration_review1
+   lsp_integration_review1_m0
+   lsp_integration_review1_m1
+   lsp_integration_review1_m2
+   lsp_integration_review1_m3
+   lsp_integration_review1_m4
+   lsp_integration_review1_m5
 
 LSP parser design
 -----------------
@@ -37,6 +44,13 @@ parser:
   acceptance criteria.
 * :doc:`lsp_integration_plan` breaks LSP server, editor, semantic analysis, and
   VS Code integration work into independently testable steps.
+* :doc:`lsp_integration_review1` gives the shared remediation rules and review
+  discipline for Milestones 0 through 5.
+* :doc:`lsp_integration_review1_m0`, :doc:`lsp_integration_review1_m1`,
+  :doc:`lsp_integration_review1_m2`, :doc:`lsp_integration_review1_m3`,
+  :doc:`lsp_integration_review1_m4`, and
+  :doc:`lsp_integration_review1_m5` contain the corresponding milestone-specific
+  findings, fixes, and exit gates.
 
 Python codebase
 ---------------
