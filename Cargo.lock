@@ -130,6 +130,7 @@ dependencies = [
  "enaml-syntax",
  "futures",
  "rowan",
+ "serde",
  "serde_json",
  "tokio",
  "tower",
