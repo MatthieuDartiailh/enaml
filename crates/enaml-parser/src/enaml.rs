@@ -370,14 +370,11 @@ impl<'a> Parser<'a> {
         if matches!(
             self.current_kind(),
             Some(SyntaxKind::Ident) | Some(SyntaxKind::Keyword)
-        ) && self
-            .lex
-            .tokens
-            .get(self.index + 1)
-            .is_some_and(|token| matches!(token.kind, enaml_lexer::TokenKind::Punctuation(":")))
-        {
+        ) {
             self.bump();
-            self.expect(SyntaxKind::Colon, "expected ':' after child identifier");
+            if matches!(self.current_kind(), Some(SyntaxKind::Colon)) {
+                self.expect(SyntaxKind::Colon, "expected ':' after child identifier");
+            }
         }
         self.parse_enaml_body(SyntaxKind::ChildDefBody);
         self.finish_node();
