@@ -48,7 +48,9 @@ components:
 ``tools/vscode``
     The VS Code extension.  It registers the Enaml language, starts and stops
     the server, provides a TextMate fallback grammar, and contributes settings
-    and commands.
+    and commands.  ``tools/vscode/README.md`` is the user-facing compatibility
+    contract for setup, settings, currently supported features, and current
+    limitations.
 
 ``tests/lsp``
     Cross-language fixtures and a protocol driver.  Fixtures assert LSP ranges,
@@ -114,6 +116,12 @@ LSP implementation steps must preserve the following invariants:
   syntax pointers rather than line splitting or same-name matching;
 * every syntax pointer or semantic identity is scoped to a document generation
   or source fingerprint and cannot be reused with an unrelated parse.
+
+Every change which adds, removes, or changes an editor-visible LSP capability
+must update ``tools/vscode/README.md`` in the same change.  The feature table
+must describe reachable behavior rather than planned helper code, and the
+change must include extension-host or executable protocol evidence for every
+newly advertised capability.
 
 Milestone 0: protocol, highlighting, and VS Code smoke loop
 ===========================================================

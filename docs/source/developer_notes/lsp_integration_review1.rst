@@ -233,6 +233,11 @@ For every feature:
 #. make a real executable transcript request;
 #. verify the result at the client-observable protocol boundary.
 
+The user-visible feature table and limitations in ``tools/vscode/README.md``
+must be updated with the same change.  Do not advertise a capability there
+until its Tower-LSP method and the VS Code observation path are both wired and
+tested.  Do not leave a delivered capability out of the README.
+
 It is not sufficient to:
 
 * add a helper module and unit test;
