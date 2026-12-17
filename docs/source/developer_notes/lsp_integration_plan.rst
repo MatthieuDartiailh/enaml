@@ -56,15 +56,45 @@ components:
     of the VS Code UI.
 
 The LSP server consumes the lossless Rowan tree from ``enaml-parser`` and never
-uses the PyO3 AST-lowering path.  Analysis state contains owned syntax and index
-data; it does not retain lexer token borrows.  This keeps parser lowering and
-editor analysis as separate dependency paths:
+uses the PyO3 AST-lowering path.  Rowan has two distinct representations in
+this architecture:
+
+``GreenNode``
+    The immutable, lossless, structurally shared parser output owned by the
+    snapshot's parse result.  It is the persistent syntax representation.
+
+``SyntaxNode`` red view
+    A transient cursor view created from the green tree.  It supplies absolute
+    ranges, parent and ancestor links, sibling traversal, and token lookup.
+    Typed Enaml syntax accessors should use this view for structural extraction.
+
+The red view is not a second tree to persist alongside the green tree.  Red
+nodes are Rowan cursors whose lifetimes may keep their parent paths resident;
+the LSP must not store them in snapshots, project indexes, futures, or
+cross-task state.  Index construction may hold one red root for one ordered
+build, and a request may create a short-lived red root when it needs structural
+navigation.  Results must be copied into owned ranges, kinds, identities, and
+query records before that view is dropped.
+
+When later code must remember a syntax location, it must use a
+``SyntaxNodePtr`` or typed ``AstPtr`` together with the snapshot generation or
+source fingerprint.  A pointer without its version identity is not a valid
+cross-request reference.  The pointer is resolved against a newly created red
+root of the matching snapshot; it is never treated as a live node.
+
+This keeps parser lowering and editor analysis as separate dependency paths:
 
 .. code-block:: text
 
-   enaml-lexer -> enaml-syntax -> enaml-parser -> Rowan -> enaml-lsp
-                                                        -> protocol
-                                           Python AST -X-> enaml-lsp
+   enaml-lexer -> enaml-syntax -> enaml-parser -> green tree
+                                                    |
+                                                    v
+                                         transient Rowan red view
+                                                    |
+                                                    v
+                                     owned syntax/semantic index -> protocol
+
+   Python AST -X-> enaml-lsp
 
 LSP implementation steps must preserve the following invariants:
 
@@ -77,7 +107,13 @@ LSP implementation steps must preserve the following invariants:
 * semantic analysis never guesses a concrete result for a runtime-generated
   dynamic name;
 * a parent-scope requirement is represented separately from an ordinary
-  unresolved name.
+  unresolved name;
+* persistent snapshot and project state contain owned green-backed data and
+  indexes, never live red nodes or tokens;
+* structural queries use the red view, typed syntax accessors, or versioned
+  syntax pointers rather than line splitting or same-name matching;
+* every syntax pointer or semantic identity is scoped to a document generation
+  or source fingerprint and cannot be reused with an unrelated parse.
 
 Milestone 0: protocol, highlighting, and VS Code smoke loop
 ===========================================================

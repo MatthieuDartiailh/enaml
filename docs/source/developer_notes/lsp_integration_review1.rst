@@ -153,6 +153,7 @@ Introduce a stable internal symbol identity.  A symbol identity must retain at
 least:
 
 * the declaration document;
+* the document generation or source fingerprint;
 * declaration range;
 * declaring lexical scope;
 * symbol kind;
@@ -162,6 +163,19 @@ least:
 Features which edit or navigate to a declaration must operate on identity, not
 identifier spelling.  Metadata, completion, hover, highlights, references,
 rename, and code lenses must receive the identity selected by the resolver.
+
+The same rule defines the Rowan storage boundary.  Parser and snapshot state
+own the immutable green tree.  ``SyntaxNode`` and ``SyntaxToken`` are transient
+red-view cursors created from that green tree only while an index or request is
+being evaluated.  Long-lived analysis and project records store owned ranges,
+kinds, and identities, not live Rowan nodes or tokens.
+
+If an analysis phase must remember a syntax location, use a
+``SyntaxNodePtr`` or typed ``AstPtr`` qualified by the document generation or
+source fingerprint.  Resolve it only against a red root created from the
+matching snapshot.  Typed structural accessors and red-view ancestry replace
+line, prefix, and first-name matching, while the persistent index remains
+Send-safe and independent of red-cursor lifetimes.
 
 F5: Real protocol acceptance tests
 ----------------------------------
@@ -351,9 +365,12 @@ Do not use first-name, substring, file-wide name, or line-text matching for:
 * hierarchy;
 * code lenses.
 
-Use Rowan structure and the resolver's declaration identity.  Any fallback must
-be explicit, conservative, and tested as unresolved rather than represented as
-a successful result.
+Use Rowan structure from a transient red view and the resolver's declaration
+identity.  Typed syntax accessors should encapsulate direct-child and
+parent-kind rules.  Retain only owned query records or generation-qualified
+syntax pointers after a traversal.  Any fallback must be explicit,
+conservative, and tested as unresolved rather than represented as a successful
+result.
 
 Run the repository gates exactly
 --------------------------------
@@ -545,6 +562,11 @@ The review is closed when:
 * all emitted positions are UTF-16 correct;
 * all file keys and URIs use shared conversion;
 * no feature bases semantic identity on text matching;
+* persistent snapshot and project state retain no live Rowan red nodes or
+  tokens;
+* syntax pointers are qualified and resolved only against the matching
+  document generation;
+* typed red-view accessors own the shared structural extraction rules;
 * request cancellation and versions prevent stale output;
 * workspace indexing and shutdown manage real owned tasks;
 * configuration changes reach the server and alter behavior;
