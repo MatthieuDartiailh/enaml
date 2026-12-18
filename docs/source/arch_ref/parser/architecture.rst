@@ -40,12 +40,19 @@ Crate boundaries
 
 ``crates/enaml-syntax``
    owns ``SyntaxKind``, Rowan language plumbing, and the shared concrete syntax
-   kinds used by the parser and LSP.
+   kinds used by the parser and LSP.  It also owns typed red-syntax wrappers for
+   declarations, parameters, targets, strings, bindings, and other constructs
+   that must be traversed consistently by more than one consumer.
 
 ``crates/enaml-parser``
    owns the public ``parse`` entry points, parser events, diagnostics,
    target-version options, Pratt expression parsing, and recursive-descent
    parsing of Python and Enaml constructs.
+
+``crates/enaml-parser/src/bin/enaml-cst.rs``
+   provides the ``enaml-cst`` development tool.  It renders the lossless Rowan
+   syntax tree, source ranges, comments, kind-filtered nodes, or typed wrapper
+   views for a source file.
 
 ``crates/enaml-ast``
    owns the PyO3 bridge from Rowan syntax to Python ``ast`` and
@@ -108,6 +115,35 @@ The public ``Parse`` result exposes:
 * feature uses with minimum target versions;
 * parser events used to inspect construction order;
 * the configured target version.
+
+Typed syntax and inspection
+---------------------------
+
+The red syntax tree must not be consumed by independent positional scans at
+every call site.  ``crates/enaml-syntax/src/ast.rs`` provides typed
+``AstNode``-style wrappers around Rowan ``SyntaxNode`` values.  These wrappers
+expose names, identifiers, parameter lists, targets, strings, bindings,
+declarative children, and similar structural roles through a shared API.
+
+Typed wrappers are views rather than alternate syntax trees.  They retain their
+Rowan ``SyntaxNode`` and source ranges, so AST lowering and LSP providers can
+use the same structural contract without duplicating or discarding trivia.
+
+Use ``enaml-cst`` while implementing or reviewing parser changes:
+
+.. code-block:: console
+
+   cargo run -p enaml-parser --bin enaml-cst -- path/to/source.enaml
+   cargo run -p enaml-parser --bin enaml-cst -- --ranges path/to/source.py
+   cargo run -p enaml-parser --bin enaml-cst -- --typed --ranges path/to/source.enaml
+   cargo run -p enaml-parser --bin enaml-cst -- --typed --kind Binding path/to/source.enaml
+   cargo run -p enaml-parser --bin enaml-cst -- --comments path/to/source.enaml
+
+The default output is the complete lossless syntax dump.  ``--ranges`` includes
+source ranges, ``--comments`` prints comment tokens, ``--kind`` filters nodes,
+and ``--typed`` renders supported wrappers through their typed accessors.
+When a parser change affects an existing typed wrapper, test both the raw CST
+shape and the typed API before AST or LSP conversion is changed.
 
 Expression parsing
 ------------------
@@ -184,3 +220,5 @@ Every parser change must preserve:
 * target-version feature recording;
 * differential behavior against the legacy PEG parser;
 * strict behavior in the PyO3 converter.
+* typed CST wrappers remain usable for every supported syntax shape;
+* parser tools can inspect raw, ranged, comment, and typed views.

@@ -13,3 +13,4 @@ extend those subsystems.
 
    parser/index
    lsp/index
+   formatter/index
