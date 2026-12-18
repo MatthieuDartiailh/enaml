@@ -1,0 +1,559 @@
+# Standalone Enaml Formatter Plan
+
+## 1. Non-negotiable contract
+
+1. **The Rowan parser is the single source of truth**
+   - Consume the existing lossless CST from `crates/enaml-syntax` and
+     `crates/enaml-parser`.
+   - Do not introduce a second lexer, regex-based parser, or string-rewrite
+     pass.
+   - Do not use the Python or Enaml AST as the formatting input.
+
+2. **Byte-for-byte Ruff compatibility for standard Python**
+   - For a document accepted as ordinary Python, output must match Ruff format
+     with the same options.
+   - Pin one Ruff version in the test tooling; update it only in explicit,
+     reviewed changes.
+   - Initial option set:
+     - line width: 88;
+     - spaces, 4-wide indentation;
+     - double-quote preference;
+     - respect magic trailing commas;
+     - stable, non-preview formatting.
+
+3. **Safe mixed documents**
+   - Python syntax inside an `.enaml` file uses exactly the same rules as
+     top-level Python.
+   - Enaml constructs extend the Python formatting rules rather than changing
+     them.
+   - Invalid or incomplete input is returned unchanged with a syntax error.
+     Formatting is full-document only initially.
+
+4. **Standalone delivery**
+   - Provide a reusable Rust library and an `enaml-format` executable.
+   - Do not depend on the VS Code extension or launch Ruff at runtime.
+   - LSP integration consumes the library rather than owning formatting logic.
+
+## 2. Proposed crate and module layout
+
+Add `crates/enaml-formatter`:
+
+```text
+crates/enaml-formatter/
+  src/
+    lib.rs                 # public API and format orchestration
+    options.rs             # Ruff-compatible formatting options
+    context.rs             # Rowan nodes, source offsets, comments, suppression
+    document/
+      mod.rs               # generic pretty-print IR
+      builder.rs           # group/indent/line/break primitives
+      printer.rs           # line fitting and final rendering
+    python/
+      mod.rs               # dispatch for Python CST nodes
+      expressions.rs
+      statements.rs
+      suites.rs
+      patterns.rs
+      strings.rs
+      comments.rs
+    enaml/
+      mod.rs               # Enaml-specific dispatch
+      declarations.rs
+      bindings.rs
+      children.rs
+      templates.rs
+    source.rs              # newline, BOM, and encoding handling
+    error.rs
+    bin/
+      enaml-format.rs
+  tests/
+    format.rs
+    idempotence.rs
+    ruff_compat.rs
+    semantic.rs
+    fixtures/
+      python/
+      enaml/
+  fuzz/
+```
+
+Public API:
+
+```rust
+pub fn format_source(
+    source: &str,
+    options: &FormatOptions,
+) -> Result<FormattedSource, FormatError>;
+```
+
+The parser result must be rejected if `parse.has_errors()` is true. The
+formatter must never silently format malformed syntax.
+
+## 3. Parser-readiness milestone
+
+The CST is lossless and already models all major Enaml constructs through nodes
+including `EnamlDef`, `Binding`, `OperatorExpr`, `TemplateInst`, and `DeclFunc`.
+
+Before implementing layout rules, make the CST formatter-friendly:
+
+1. Add typed accessors for:
+   - declaration names and base types;
+   - child type, child identifier, and template-instantiation targets;
+   - declaration annotations and default values;
+   - alias targets and qualified names;
+   - pragma argument lists;
+   - function parameters and return annotations;
+   - operators and right-hand sides.
+
+2. Where a construct is currently represented only by raw token children,
+   particularly pragmas, bases, aliases, and template-instantiation suffixes,
+   add or refine small CST wrapper nodes.
+
+3. Do not encode formatter whitespace in parser node structure.
+   - `Whitespace`, comments, newlines, `Indent`, and `Dedent` remain represented
+     as lossless tokens.
+   - Formatter output is a new document, not a rewritten green tree.
+
+4. Add parser fixtures proving that every formatter-accessible field:
+   - occurs in exactly one expected location;
+   - retains comments and source ranges;
+   - round-trips losslessly.
+
+This avoids formatter code depending on positional child scans, which would
+make rules difficult to review and easy to break.
+
+## 4. Formatting architecture
+
+### 4.1 Rowan dispatch
+
+Formatting starts with `Root` and recursively dispatches by `SyntaxKind`.
+
+```text
+Root
+ ├─ Python statement nodes → Python formatter
+ └─ Enaml declaration/body nodes → Enaml formatter
+```
+
+Expressions, annotations, statements in operator blocks, and declarative
+function bodies all return to the Python formatter. This is the main
+Ruff-compatibility boundary.
+
+### 4.2 Pretty-print document
+
+Use a small generic document algebra modeled on formatter IR:
+
+- text;
+- spaces;
+- hard and soft lines;
+- line suffixes for trailing comments;
+- indented groups;
+- bracket groups;
+- conditional breaks;
+- group fitting;
+- verbatim regions.
+
+The renderer chooses line breaks from a requested line width. Formatting rules
+must emit semantic intent—“space”, “breakable group”, “indent”—rather than
+precomputed strings.
+
+### 4.3 Comment ownership
+
+Comments are attached before formatting to a stable owner:
+
+- leading;
+- trailing;
+- dangling inside brackets;
+- body-leading or body-trailing.
+
+The attachment algorithm handles:
+
+- inline comments after bindings and declarations;
+- comments between parameters or collection items;
+- comments immediately before an indented child;
+- comments inside operator blocks;
+- `# fmt: off`, `# fmt: on`, and `# fmt: skip`;
+- type comments and `noqa` comments without moving them away from the relevant
+  statement.
+
+For Enaml, `fmt: skip` applies to the smallest complete construct:
+
+- a binding;
+- a child and its body;
+- an `enamldef`, template, or declarative function and its body.
+
+### 4.4 Source preservation
+
+Formatting must preserve:
+
+- UTF-8 and declared source encoding when invoked on files;
+- a BOM if present;
+- the dominant newline style;
+- one final newline according to Ruff behavior;
+- `# fmt` regions verbatim.
+
+## 5. Standard Python compatibility work
+
+Implement ordinary Python formatting in this order:
+
+1. Tokens and lexical spacing.
+2. Expressions and operator precedence.
+3. Calls, subscriptions, displays, comprehensions, and keyword arguments.
+4. Assignments, annotations, imports, returns, assertions, and simple suites.
+5. Functions, classes, decorators, parameters, and suites.
+6. Conditionals, loops, `try`, `with`, and pattern matching.
+7. Strings, f-strings, t-strings, docstrings, and adjacent-string concatenation.
+8. Type parameters and Python 3.11–3.15 syntax.
+9. Comments and suppression directives.
+10. Blank-line and module-layout policy.
+
+The Python implementation must cover every node already exposed by the parser,
+rather than only examples currently used by Enaml files.
+
+The formatter must not:
+
+- reorder or merge imports;
+- remove semicolons only as a lint transformation;
+- alter expression values;
+- normalize string contents;
+- sort fields or members.
+
+String-quote normalization is allowed only when Ruff would make the same
+semantics-preserving change.
+
+## 6. Reviewable Enaml formatting rules
+
+These rules are intentionally explicit and should be reviewed independently
+from the Python implementation.
+
+### General Enaml rules
+
+- Indentation is exactly four spaces per level.
+- No tabs are emitted.
+- Soft keywords use one ordinary space from their following name.
+- There is no space before `:` in headers or declarations.
+- There is one space around binding operators:
+  - `=`;
+  - `:=`;
+  - `<<`;
+  - `>>`;
+  - `::`.
+- `=>` is formatted as a declaration operator with one space on each side.
+- Dotted targets remain compact: `panel.content.text`.
+- Qualified identifiers are never line-broken internally.
+- Python RHS expressions use the Python/Ruff layout engine.
+- An operator followed by a newline owns an indented Python suite.
+- Blank lines:
+  - top-level `enamldef` and `template` use class/function-level spacing;
+  - one existing grouping blank line may remain inside an Enaml body;
+  - multiple consecutive internal blank lines collapse to one;
+  - child entries do not gain a blank line merely because they are nested
+    declarations.
+
+### Rule table
+
+| Construct | Canonical rule | Example after formatting |
+| --- | --- | --- |
+| Enaml definition | One space after `enamldef`; no base-list spaces; no space before colons; optional root identifier after the header colon | `enamldef Main(Window): main:` |
+| Template definition | Function-like parameter list; annotation colon has no leading space; defaults and commas use Python parameter rules | `template LabelPanel(Content: Widget, count=1, *rest):` |
+| Attribute/event | Declaration keyword, name, optional type annotation, optional default use Python annotated-assignment spacing | `attr count: int = 1` |
+| Constant | Same spacing as an annotated assignment | `const Caption: str = "Apply"` |
+| Alias | Compact qualified target after `:` | `alias content_text: panel.content.text` |
+| Pragma | Name immediately after one space; arguments use Python call formatting | `pragma runner("fast", label=worker)` |
+| Child definition | Child type immediately followed by `:`; optional identifier immediately followed by a second colon | `Container: content:` |
+| Child without identifier | Exactly one trailing colon | `PushButton:` |
+| Template instantiation | Arguments use call formatting; optional instance targets occupy the suffix after `:` | `FormControl(Attr, MemberType): control:` |
+| Multiple template targets | Comma-space between targets; starred targets stay attached | `Item(1, *items): first, *others:` |
+| Inline binding | One space around the binding operator | `text << model.label` |
+| Qualified binding | Same operator spacing; dotted LHS remains compact | `panel.content.text = "hello"` |
+| Block binding | Operator at end of header line; one indented Python suite below | `clicked ::` followed by a four-space-indented block |
+| Block subscription | Same block rule; Python `return` and statements inside use Ruff rules | `main.value <<` followed by an indented suite |
+| Declarative function | `func` uses the same parameter and return-type rules as `def`; `async func` remains two words | `func format(value: int, *, upper=False) -> str:` |
+| Declarative override | One space around `=>`; parameter list is function-like | `layout_constraints => (current) -> bool:` |
+| Inline Enaml body | Retain a legal simple suite and format it with Ruff simple-suite behavior | `template Item(): pass` |
+
+### Representative transformation
+
+Before:
+
+```enaml
+enamldef Main( Window ) : main :
+    attr title : str="Main"
+    alias label : main.label
+    Container : content :
+        label.text<<model.title
+        clicked::
+            self.model = model
+    func close( event : Event )->None:
+        event.accept()
+```
+
+After:
+
+```enaml
+enamldef Main(Window): main:
+    attr title: str = "Main"
+    alias label: main.label
+    Container: content:
+        label.text << model.title
+        clicked ::
+            self.model = model
+
+    func close(event: Event) -> None:
+        event.accept()
+```
+
+The blank line before `func` follows the class-like method rule; child and
+binding entries otherwise remain visually grouped.
+
+### Wrapping rules for Enaml headers
+
+1. Prefer breaking parenthesized argument and parameter lists.
+2. Add a trailing comma when a call or parameter list becomes multiline,
+   matching Ruff.
+3. A postfix child identifier or template target is not split independently in
+   the first version.
+4. If a qualified alias target cannot legally be parenthesized, it may remain
+   over line width.
+5. Long RHS expressions break using ordinary Python expression rules.
+
+Example:
+
+```enaml
+LabelPanel(
+    model,
+    style=style,
+): panel:
+    pass
+```
+
+## 7. Testing strategy
+
+### 7.1 Fixture tests
+
+Add input/output fixture pairs for:
+
+- every Enaml syntax node;
+- short and wrapped forms;
+- comments before, inside, and after headers;
+- trailing commas;
+- empty and single-line bodies;
+- block subscriptions and notification handlers;
+- template specialization and instantiation;
+- all binding operators;
+- nested Python suites;
+- strings, f-strings, comprehensions, type parameters, and match statements
+  inside Enaml.
+
+Every fixture asserts:
+
+1. expected output;
+2. formatted output parses without diagnostics;
+3. `format(format(input)) == format(input)`;
+4. the semantic AST is unchanged.
+
+### 7.2 Ruff differential tests
+
+Create `tests/ruff_compat.rs`:
+
+1. Gather all valid Python fixtures under `tests/core/parser/valid/python`.
+2. Run:
+   - `ruff format` with the pinned version and pinned options;
+   - the Enaml formatter on the same text.
+3. Require byte-for-byte equality.
+
+Also generate Python-only snippets from the existing parser statement and
+expression cases. Ruff mismatches are formatter test failures, not accepted
+exceptions.
+
+The pinned Ruff executable is a **test oracle only**. It is not used by the
+production formatter or LSP.
+
+### 7.3 Semantic preservation
+
+For Python-only sources:
+
+- parse before and after;
+- compare `ast.dump(..., include_attributes=False)`.
+
+For Enaml:
+
+- lower both documents through `crates/enaml-ast`;
+- normalize line and column attributes;
+- compare the resulting Python and Enaml AST structure.
+
+Comments and formatter suppression regions receive separate preservation checks
+because they are not represented in the semantic AST.
+
+### 7.4 Corpus tests
+
+Run the formatter over:
+
+- `tests/core/parser/valid/python`;
+- `tests/core/parser/valid/enaml`;
+- `examples`;
+- packaged `.enaml` files in `enaml`.
+
+For every valid file assert:
+
+- no formatter error;
+- output parses;
+- a second pass is identical;
+- the semantic AST is unchanged.
+
+Do not bulk-reformat the repository in the formatter feature PR; large corpus
+churn should be reviewed separately.
+
+## 8. `cargo-fuzz`-inspired testing
+
+Add a conventional fuzz workspace under the formatter crate.
+
+### Fuzz targets
+
+1. **`format_arbitrary_utf8`**
+   - accepts arbitrary UTF-8;
+   - asserts no panic;
+   - verifies error paths do not return formatted output for invalid syntax.
+
+2. **`format_valid_enaml`**
+   - accepts only parser-valid input;
+   - verifies parse-after-format, idempotence, and semantic preservation.
+
+3. **`format_python`**
+   - fuzzes Python-only source;
+   - verifies Enaml formatter output is equivalent to the pinned Ruff output;
+   - initially constrains itself to syntactically valid generated samples.
+
+4. **`comments_and_ranges`**
+   - mutates comments, blank lines, CRLF/LF, Unicode identifiers, and formatting
+     directives;
+   - verifies no comment loss or duplication.
+
+### Seed corpus
+
+Start from:
+
+- all parser-valid Python and Enaml fixtures;
+- all Enaml examples;
+- Enaml rule-table fixtures;
+- the Python/Ruff mismatch corpus accumulated during development.
+
+Use a small word and token dictionary for Enaml-specific keywords and
+operators:
+
+```text
+enamldef template attr event const alias pragma func async
+<< >> := :: =>
+```
+
+### Fuzz regression policy
+
+- A minimized crash or invariant failure becomes a normal fixture test.
+- Nightly CI runs each target for a fixed short duration.
+- Pull-request CI runs deterministic seed-corpus replay.
+- Sanitized fuzzing runs on Linux; the ordinary test suite continues to run on
+  all CI platforms.
+
+The core formatter never depends on `cargo-fuzz`; only the fuzz package does.
+
+## 9. CLI
+
+Provide a standalone `enaml-format` binary:
+
+```text
+enaml-format [paths...]
+enaml-format --check [paths...]
+enaml-format --diff [paths...]
+enaml-format --write [paths...]
+enaml-format --stdin-filename view.enaml
+```
+
+Behavior:
+
+- files are formatted recursively only when explicitly requested;
+- `-` reads stdin;
+- the default stdout behavior does not modify files;
+- `--check` uses a nonzero exit code when formatting is needed;
+- syntax and decoding errors name the file and original parser location;
+- invalid documents are never partially overwritten.
+
+Configuration is deliberately postponed until output parity is stable.
+Initially, CLI options mirror only the formatter options used in Ruff parity
+tests.
+
+## 10. LSP and editor integration
+
+After the library and CLI are stable:
+
+1. Implement full-document `textDocument/formatting` in
+   `crates/enaml-lsp/src/protocol.rs`.
+2. Advertise `documentFormattingProvider`.
+3. Return a full-document `TextEdit` only when formatting succeeds.
+4. Do not advertise range or on-type formatting initially.
+5. Add an executable LSP transcript test.
+6. Update the VS Code feature table in `tools/vscode/README.md`.
+
+Formatting should use the same `FormatOptions` in the CLI and LSP. There must
+not be editor-specific formatting rules.
+
+## 11. Delivery milestones
+
+### Milestone 1: formatter skeleton and Python parity
+
+- Add the new workspace crate.
+- Implement Rowan traversal and the pretty-printer.
+- Handle invalid input.
+- Implement ordinary Python expressions and statements.
+- Add Ruff parity tests on the valid Python fixture corpus.
+
+**Gate:** 100% byte-for-byte Python parity for the pinned Ruff baseline.
+
+### Milestone 2: Enaml rule implementation
+
+- Add typed CST accessors for all Enaml constructs.
+- Implement the rule table exactly as specified above.
+- Add comment ownership and formatting suppression.
+- Add golden Enaml fixtures.
+
+**Gate:** all parser-valid Enaml corpus files format idempotently and retain
+semantic ASTs.
+
+### Milestone 3: fuzz and robustness
+
+- Add `cargo-fuzz` targets and the seed corpus.
+- Add a nightly short fuzz run.
+- Test encoding, newline, Unicode, and malformed-input behavior.
+- Establish reproducible regression fixtures for every discovered crash.
+
+**Gate:** no invariant failures in the seed corpus or minimum fuzz time budget.
+
+### Milestone 4: standalone CLI
+
+- Add file, stdin, check, diff, and write modes.
+- Add stable diagnostics and exit codes.
+- Add CLI integration tests on all platforms.
+
+**Gate:** `--check` and `--write` are safe against invalid syntax and I/O
+failures.
+
+### Milestone 5: LSP and VS Code
+
+- Add full-document formatting.
+- Add protocol and extension-host tests.
+- Update documentation and release notes.
+
+Range formatting and on-type formatting remain explicitly out of scope until
+full-document formatting is stable.
+
+## 12. Acceptance criteria
+
+The formatter is complete when:
+
+- standard Python output matches the pinned Ruff formatter byte-for-byte;
+- every valid Enaml corpus file reparses after formatting;
+- semantic ASTs before and after formatting are equivalent;
+- formatting is idempotent;
+- comments and suppression directives are preserved;
+- Enaml-specific output follows the rule table without undocumented exceptions;
+- the CLI does not overwrite invalid or partially decoded files;
+- fuzz replay and a bounded fuzz run pass in CI;
+- full-document LSP formatting uses the same library and options as the CLI.
