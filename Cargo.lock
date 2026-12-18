@@ -160,6 +160,7 @@ version = "0.1.0"
 dependencies = [
  "enaml-lexer",
  "enaml-parser",
+ "enaml-source",
  "enaml-syntax",
  "pyo3",
  "rowan",
@@ -189,6 +190,7 @@ version = "0.1.0"
 dependencies = [
  "enaml-lexer",
  "enaml-parser",
+ "enaml-source",
  "enaml-syntax",
  "futures",
  "rowan",
@@ -206,6 +208,15 @@ name = "enaml-parser"
 version = "0.1.0"
 dependencies = [
  "enaml-lexer",
+ "enaml-syntax",
+ "rowan",
+]
+
+[[package]]
+name = "enaml-source"
+version = "0.1.0"
+dependencies = [
+ "enaml-parser",
  "enaml-syntax",
  "rowan",
 ]
