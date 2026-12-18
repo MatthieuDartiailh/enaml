@@ -123,6 +123,343 @@ must describe reachable behavior rather than planned helper code, and the
 change must include extension-host or executable protocol evidence for every
 newly advertised capability.
 
+Salsa-backed incremental analysis
+=================================
+
+The LSP will use Salsa as its incremental analysis database.  The parser remains
+responsible for producing a green Rowan tree, and Salsa is responsible for
+memoising the deterministic analyses derived from that tree.  Salsa is not a
+replacement for the parser, Rowan, the protocol layer, or the persistent
+project cache.
+
+The primary unit of reuse is an unchanged document analysis, not an individual
+LSP response.  The same indexed facts will feed symbols, semantic tokens,
+completion, hover, definition, diagnostics, and later project-wide queries.
+Request-position values and protocol result objects must not be Salsa inputs:
+doing so would permit every cursor position or requested range to create a
+long-lived cache entry while repeating the same underlying tree work.
+
+Ownership and data boundaries
+-----------------------------
+
+The server has four distinct owners:
+
+``DocumentStore`` or its replacement
+    Owns the protocol liveness map: open documents, accepted LSP versions,
+    generations, close state, and freshness checks.  It is allowed to refer to
+    a Salsa document input, but must not contain a second parse or semantic
+    index.
+
+Salsa database
+    Owns immutable inputs and memoised derived values.  Its inputs contain a
+    stable file identity, normalized source text, parser target version, and
+    workspace analysis configuration.  LSP document versions are deliberately
+    not query dependencies: a newer version with identical normalized text
+    must refresh publication freshness without discarding valid analysis.
+
+Green-backed parse result
+    The result of the parse query.  It owns an immutable Rowan ``GreenNode``
+    (directly or through the parser's ``Parse`` type) plus parser diagnostics
+    and target-version facts.  It is shared by all analyses for that source.
+
+Owned red-tree extraction
+    The result of the syntax-index query.  It contains only owned, thread-safe
+    records such as kinds, names, text ranges, parent indexes, scopes, symbols,
+    token records, and versioned syntax pointers.  A tracked query result must
+    never contain a red ``SyntaxNode``, ``SyntaxToken``, iterator, or cursor
+    lifetime.
+
+An indexed query may create one transient red root and perform one ordered
+walk.  It must copy every fact needed by downstream queries before that root
+is dropped.  Resolving an ``OwnedSyntaxPointer`` is allowed to create a new,
+short-lived red root against the matching parse result, but pointer resolution
+is not a way to carry a live red cursor through the database.
+
+Input and query graph
+---------------------
+
+The initial database graph is:
+
+.. code-block:: text
+
+   FileId + normalized source + parser target
+       |
+       +--> parse_document ----------------> parser diagnostics
+       |         |
+       |         +--> syntax_index -------> owned tokens
+       |                  |                 owned syntax/parent records
+       |                  |                 scopes and declarations
+       |                  |                 name occurrences
+       |                  |                 folding and symbol relationships
+       |                  +--> document facts
+       |                  +--> scope/name index
+       |                            |
+       |                            +--> parent-scope contracts
+       |                            +--> name resolutions
+       |
+       +--> line_index
+
+   Analysis configuration
+       |
+       +--> semantic summary
+       +--> dynamic diagnostics
+       +--> completion policy
+
+   syntax + scope + contract facts
+       |
+       +--> document symbols
+       +--> folding ranges
+       +--> semantic-token records
+       +--> semantic classification signature
+       +--> local and parent-scope diagnostics
+
+``syntax_index`` is initially allowed to absorb the current
+``SnapshotAnalysis`` and ``SymbolTable`` construction so the first migration
+does not change semantics.  That extraction is the only query permitted to
+make a full red-tree pass.  As a feature moves to the index, it must stop
+calling ``parse().syntax().descendants()`` or scanning every token in its
+request handler.  Frequently used facts should migrate from helper-specific
+traversals into the owned index rather than creating a second memoised query
+which independently traverses the full tree.
+
+The owned index must expose efficient lookup operations which do not need a red
+tree:
+
+* token lookup at a byte offset, using sorted owned token records;
+* ancestor lookup from a parent pointer or compact parent index for selection
+  ranges and context classification;
+* declaration and occurrence lookup by range;
+* scope and visibility lookup by range;
+* ordered child and declaration relationships for document symbols;
+* foldable node ranges, including the last meaningful content line;
+* instantiation records and owned owner/child relationships for parent-scope
+  matching.
+
+In particular, definition, hover, highlight, completion, and selection-range
+requests should become lookups and joins over cached facts.  They may compute a
+small response at the requested position, but that response must not require a
+new full-file traversal.  Range semantic tokens should filter a cached ordered
+semantic-token record set and convert it to the LSP delta representation;
+they must not perform a second classification pass.
+
+The tracked query implementations must be deterministic.  Their inputs are
+source/configuration values, and their outputs are owned analysis values.
+Thread-local request IDs, client capabilities, cancellation objects, elapsed
+time, logs, and LSP response options are not tracked inputs.  LSP presentation
+and protocol concerns stay in an outer request layer.
+
+Invalidation and result reuse
+-----------------------------
+
+A source text or parser-target change updates the corresponding Salsa input
+once.  Salsa then invalidates the affected parse and its dependants.  A text
+edit invalidates that file, not every open file.  A workspace configuration
+change invalidates only queries which declare a dependency on the changed
+configuration.
+
+Query outputs which are small, owned, and cheaply comparable should implement
+equality so Salsa can stop propagation when a derived semantic result did not
+change.  This is especially useful for ``semantic_classification_signature``,
+parent-scope contracts, export indexes, and protocol-independent diagnostic
+records.  The green parse and large structural indexes may use identity-based
+results or opt out of deep equality when comparing them would cost as much as
+the work being cached; any such opt-out must be confined and documented.
+
+The following cases define the required invalidation behavior:
+
+* a repeated request for unchanged text reuses parse, line, and syntax-index
+  results;
+* an edit in one document does not reparse or re-index an unrelated document;
+* a whitespace or comment edit may reparse the file, but a semantic result with
+  equal owned data is reused and must not trigger a semantic-token refresh;
+* changing the target Python version re-runs parser and target-dependent
+  queries, while leaving configuration-independent workspace file discovery
+  unchanged;
+* changing diagnostic policy re-runs diagnostics and token subtypes only where
+  that policy is declared as a dependency;
+* closing an overlay releases its open-document input after freshness-sensitive
+  work is cancelled; a closed file may still be represented by a workspace
+  file input if project analysis owns it;
+* an old result remains valid only inside the request snapshot which created
+  it and can never be published after the document generation changes.
+
+Salsa memoisation is in-memory and process-local.  The Milestone 3 persistent
+cache remains a separate, explicitly versioned serialization layer.  A server
+restart may populate that layer into Salsa inputs or use a validated cached
+analysis product; it must not assume Salsa's internal memoisation format is
+stable.  Cache corruption, schema mismatch, and cache absence remain explicit
+states rather than silently producing incomplete analysis.
+
+Concurrency, cancellation, and protocol freshness
+-------------------------------------------------
+
+Protocol notifications are the only code allowed to mutate Salsa inputs.
+Request handlers obtain a database snapshot associated with the current file
+generation and execute blocking analysis on ``spawn_blocking``.  The async
+transport and document map must not be held while a tracked query walks a
+tree.
+
+Input updates invalidate or cancel work performed against an older Salsa
+revision.  Request-level cancellation remains an independent protocol concern:
+
+* the wrapper checks the existing ``AnalysisControl`` before starting each
+  expensive tracked query and before materialising a response;
+* a cancelled request never publishes diagnostics, tokens, or semantic refresh
+  state;
+* shared memoised work must not be poisoned by one request's cancellation;
+  partial indexes are never inserted into the cache;
+* a long non-shared traversal checks cancellation at deterministic chunk
+  boundaries, while Salsa revision cancellation protects long work from
+  superseded inputs;
+* after a blocking task returns, the existing URI generation, source identity,
+  target version, and shutdown checks are repeated before publication.
+
+Concurrent requests for the same unchanged input may share the same parse and
+syntax index.  Tests must assert deterministic output and exactly one initial
+full index build, not merely that two requests return equal values.
+
+Project-wide extension
+----------------------
+
+The same graph expands to project analysis without caching protocol requests:
+
+.. code-block:: text
+
+   workspace roots + configuration
+       |
+       +--> discovered file set
+                  |
+                  +--> FileId source inputs
+                  |         |
+                  |         +--> parse_document
+                  |         +--> syntax_index
+                  |         +--> file_exports
+                  |
+                  +--> module/import graph
+                            |
+                            +--> resolved imports
+                            +--> reverse references
+                            +--> inherited members
+                            +--> workspace symbols
+
+Each ``FileId`` has one authoritative source.  For an open file that source is
+the editor overlay; for a closed file it is the last validated disk read or a
+validated persistent-cache record.  A watched-file event changes the one input
+for that file, allowing Salsa to invalidate its exports and the provable
+dependants.  An unrelated file must remain a cache hit.
+
+Project queries must include configuration in their declared dependencies.
+Import roots, Python search paths, include/exclude rules, target version, and
+analysis schema version cannot be global ambient state read by a query.
+
+Mergeable migration sequence
+----------------------------
+
+Salsa is introduced in small steps rather than by replacing the complete
+analysis system at once.
+
+.. list-table:: Salsa migration steps
+   :header-rows: 1
+   :widths: 7 49 44
+
+   * - Step
+     - Change
+     - Automated acceptance test
+   * - S.0
+     - Add analysis query counters and establish a regression baseline for
+       parse count, red-root count, token pass count, and repeated protocol
+       requests.  Document which traversals are expected in each existing
+       feature.
+     - A 10,000-line fixture records the first and repeated request counts.
+       Existing result fixtures and latency gates remain byte-for-byte and
+       threshold-equivalent.
+   * - S.1
+     - Add a Salsa database module and a compatibility ``DocumentSnapshot``
+       view.  Move normalized text, target version, and stable file identity
+       into inputs without changing LSP behavior.  Source version and
+       generation remain in protocol-owned state.
+     - Snapshot, retarget, close, cancellation, malformed-input, Unicode, and
+       out-of-order-version tests pass.  Two database snapshots of the same
+       file input reuse the same parse and line-index results.
+   * - S.2
+     - Make parsing and line-index construction lazy tracked queries.  Remove
+       eager semantic analysis from snapshot construction and retain the
+       existing parser-diagnostic contract.
+     - Repeated parser diagnostics do not rebuild a green tree.  A parser
+       diagnostic request does not construct a symbol table, and an edit
+       invalidates only the affected file's parse and line index.
+   * - S.3
+     - Replace the eager ``SnapshotAnalysis`` build with one ``syntax_index``
+       tracked query which owns the ordered token, syntax-record, scope,
+       declaration, and symbol data.  Keep its first version as a semantics-
+       preserving extraction of ``SymbolTable``.
+     - All existing analysis fixtures pass.  The first build creates exactly
+       one red root and performs one node/token pass; every subsequent request
+       for unchanged input performs zero full passes.
+   * - S.4
+     - Migrate document symbols, folding, selection, definition, hover,
+       highlights, and completion to owned-index lookup.  Eliminate request
+       paths which create a fresh red root or rescan every token.
+     - Each feature is tested against the same 10,000-line fixture and asserts
+       zero full traversals after the syntax index exists.  Stable pointer
+       resolution remains covered by replacement and retarget tests.
+   * - S.5
+     - Memoise parent-scope contracts, parent matches, semantic-token records,
+       semantic classification signatures, and semantic diagnostics as derived
+       tracked queries.  Materialise full/range token responses and protocol
+       diagnostics outside the cache.
+     - Repeated full and range token requests classify once.  Whitespace-only
+       changes with equal semantic records produce no refresh; semantic
+       changes produce exactly one refresh and no stale publication.
+   * - S.6
+     - Move protocol request execution to database snapshots and add a checked
+       cancellation/freshness boundary around tracked queries.  Preserve the
+       existing stale-generation tests.
+     - The cancellation race suite proves that an edit, close, retarget,
+       shutdown, or explicit cancellation cannot publish an old result, and
+       concurrent requests share the initial index build.
+   * - S.7
+     - Extend the graph to project exports, module resolution, reverse
+       references, workspace symbols, inherited members, and dependency
+       invalidation.  Add cache retention and memory limits for closed files.
+     - A three-file dependency graph recomputes only the changed export and
+       provable dependants.  A disconnected file remains a cache hit, and
+       invalidation order is deterministic.
+   * - S.8
+     - Add the versioned persistent-cache adapter for validated, closed-project
+       files.  Populate Salsa through the normal input boundary rather than
+       exposing or persisting Salsa internals.
+     - Corrupt, incompatible, and missing cache states are explicit and
+       recoverable.  Reopening unchanged sources avoids parser/index
+       construction for every cacheable file.
+
+Salsa acceptance gates
+----------------------
+
+In addition to the existing milestone gates, Salsa-specific tests must verify
+reuse rather than only latency:
+
+* after an initial request on an unchanged 10,000-line document, any sequence
+  of document symbols, folding ranges, selection ranges, completion,
+  definition, hover, highlights, and semantic tokens creates no additional
+  red root and performs no additional whole-document token traversal;
+* a repeated cached full-file query remains below 10 ms at p95 on the primary
+  development platform, excluding JSON-RPC serialization;
+* a one-file edit does not increment parse or syntax-index counters for any
+  unrelated open or indexed file;
+* when the semantic signature is unchanged, no
+  ``workspace/semanticTokens/refresh`` notification is sent;
+* all counters and timings omit document text, identifiers, URIs, and paths
+  from production telemetry;
+* memory use is bounded for request positions and ranges: the database stores
+  per-document facts and per-project facts, not a cache entry for every LSP
+  position.
+
+The latency threshold may be tightened, but the zero-whole-document-rescan
+assertion is the primary correctness condition for the caching work.  Failing
+cache hits must be diagnosed explicitly rather than hidden behind a second
+uncached implementation.
+
 Milestone 0: protocol, highlighting, and VS Code smoke loop
 ===========================================================
 

@@ -12,6 +12,60 @@ review discipline which apply here.
 Milestone 3 remediation
 =======================
 
+Salsa and red-tree baseline
+---------------------------
+
+Milestone 3 extends the Salsa analysis database used by
+``DocumentSnapshot``.  The process-local database now memoises parsing, line
+indexes, and the canonical syntax index by normalized source text and parser
+target version; equal source inputs share owned results even when their
+protocol URIs or document versions differ.  Document versions, generations,
+open/close state, and publication freshness remain outside Salsa.
+
+The project layer must use the same query graph, not create a second parser or
+project-specific snapshot cache.  For one normalized source/target key, the
+canonical syntax-index query constructs one transient red root and produces
+all owned token, syntax, scope, declaration, occurrence, parent-contract, and
+symbol records.  A project with many files therefore has one cached red-root
+analysis per source/target key, never one shared cross-file red tree and never
+several independent red roots for one file.
+
+The project service and background worker must:
+
+* extend the ``DocumentSnapshot`` Salsa compatibility view for open and closed
+  files rather than call ``parse.syntax()`` or build a parallel project
+  traversal;
+* represent every workspace file with one authoritative Salsa source input,
+  selected from an open-document overlay, validated disk read, or validated
+  persistent-cache record;
+* consume the indexed syntax facade, symbol table, occurrence records, and
+  generation-qualified syntax pointers produced by M2;
+* retain no live ``SyntaxNode`` or ``SyntaxToken`` across a task, cache, or
+  project-index boundary;
+* persist owned ranges, identities, parser configuration, source fingerprints,
+  and schema versions;
+* reuse the open snapshot's canonical tracked analysis for project requests;
+* perform disk reads, parsing, and index construction outside request threads;
+* never recover project records from line splitting, source rereads, or
+  same-name scans on the protocol path.
+
+A closed-file index record is invalid for a new snapshot unless its document
+identity, parser target version, source fingerprint, resolver/index schema, and
+syntax-pointer generation all match.  Request-local cursor lookup may resolve
+an owned range against a matching parse result, but it must not rebuild the
+file's analysis.  Salsa memo entries and internals are process-local and are
+not persistent-cache formats.
+
+M3 prerequisite: manual Enaml baseline
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+M3 may consume the M2 baseline only after M1-R13 and M2-R23 are closed.  Those
+items prove that a real VS Code session recognizes keywords, returns an
+Outline, resolves attached ``enamldef``/child/template IDs, and treats
+``self``/``change`` in notification blocks as sound implicit names.  Project
+indexing must not normalize any of those names into unresolved or dynamic
+records and then make that incorrect state persistent.
+
 M3.1: Honor initialization workspace data
 -----------------------------------------
 
@@ -38,16 +92,19 @@ separately as ``ProjectService``, but the backend must own the service and
 invoke it from its typed ``LanguageServer`` methods.  It should own:
 
 * workspace roots and configured discovery rules;
-* open-document precedence;
-* the persistent per-file index;
+* the mapping from canonical file identity to Salsa input;
+* open-document precedence and overlay-to-disk transitions;
+* persistent-cache serialization and restoration into Salsa inputs;
 * import and export graphs;
 * reverse references;
-* invalidation state;
+* configuration inputs on which tracked project queries depend;
 * a background index worker;
 * cancellation and shutdown state.
 
-Feature helpers must be dependencies of this service rather than independent
-APIs invoked only by unit tests.
+Salsa input mutation is protocol/background-worker work; tracked project
+queries must not read ambient workspace maps, filesystem state, or
+configuration globals.  Feature helpers must be dependencies of this service
+rather than independent APIs invoked only by unit tests.
 
 M3.3: Implement a real background index lifecycle
 ------------------------------------------------
@@ -79,6 +136,10 @@ Nested methods, function locals, inner classes, and component members must be
 available to local analysis but not to the module export table.  Every export
 must retain declaration range, source fingerprint, and symbol identity.
 
+``file_exports`` is a tracked query over the canonical syntax index and project
+analysis configuration.  It must return owned, cheaply comparable records so
+an edit whose exports are unchanged can be backdated by Salsa.
+
 M3.5: Complete import and re-export resolution
 ----------------------------------------------
 
@@ -92,7 +153,8 @@ Build import edges from Rowan syntax rather than line splitting.  Support:
 * direct, aliased, and supported wildcard re-exports.
 
 Each unresolved or ambiguous edge must carry explicit status.  Do not choose
-the first match by ordering.
+the first match by ordering.  Workspace roots and search paths are Salsa
+inputs, and import resolution results depend on them explicitly.
 
 M3.6: Store semantic reference records
 ---------------------------------------
@@ -108,15 +170,21 @@ records:
 * child or template instantiation target.
 
 References can then answer without disk I/O or lock waits on the request path.
-``includeDeclaration`` must be implemented exactly, including aliased imports.
+``semantic_references`` is a tracked derived query over file export and
+occurrence records.  The persistent cache may serialize its owned output, but
+must repopulate the query graph instead of becoming a separate request-time
+reference index.  ``includeDeclaration`` is a response-time filter and must be
+implemented exactly, including aliased imports.
 
 M3.7: Build path-based dependency invalidation
 ---------------------------------------------
 
-Derive dependency edges from resolved imports.  Invalidate a changed file and
-only its provable transitive dependants.  Handle relative imports, package
-initializers, re-exports, and cycles.  Publish a diagnostic only if the
-diagnostic result changed.
+Derive dependency edges from resolved imports.  Updating one file's Salsa input
+must invalidate its exports, edges, and only its provable transitive
+dependants.  Handle relative imports, package initializers, re-exports, and
+cycles.  Project queries must return comparable owned values where practical
+so unchanged exports and diagnostics are backdated.  Publish a diagnostic only
+if the diagnostic result changed.
 
 Tests must record the exact invalidation set for:
 
@@ -138,6 +206,9 @@ Navigation must resolve the cursor's symbol before interpreting its base:
 * aliases and re-exports preserve the exposed and underlying locations.
 
 Protocol tests must assert exact ranges rather than only non-empty results.
+The resolved cursor occurrence may be an untracked request argument; the
+cross-file target, export, and hierarchy facts it joins must remain tracked
+source/project queries.
 
 M3.9: Correct inherited member and hierarchy lookup
 ---------------------------------------------------
@@ -166,7 +237,9 @@ Store:
 
 Corrupt or incompatible data must be logged or returned through a typed
 recovery path, discarded, and rebuilt.  It must not silently produce an empty
-success-shaped project.  Test tampering and schema changes.
+success-shaped project.  Restoring a valid record means populating normal
+Salsa source/project inputs; no Salsa memo table or internal ID may be
+serialized.  Test tampering and schema changes.
 
 M3.11: Integrate every project protocol method
 ----------------------------------------------
@@ -199,7 +272,41 @@ Use a 1,000-file project fixture to assert:
 * a one-file edit invalidates only its provable dependants;
 * reopening an unchanged project reuses fingerprints and does not reparse all
   cached files;
+* unrelated files remain Salsa cache hits;
+* cache-hit requests do not reconstruct the syntax index;
 * background indexing remains cancellable.
+
+M3.13: Prove the project layer preserves the canonical snapshot index
+----------------------------------------------------------------------
+
+The project layer must add cross-file graph data, not a competing syntax
+analysis.  All persisted exports, dependencies, occurrences, inherited
+members, hierarchy records, and syntax locations must be derived from the
+canonical M2 snapshot index or from records computed from its single red-root
+build.
+
+Add instrumentation and source/dependency-boundary tests proving:
+
+* one red root, one full node pass, and one full token pass per normalized
+  file source/target key, including when equal content is represented by
+  different URI/version wrappers;
+* no project module calls ``parse.syntax()`` outside the canonical
+  ``syntax_index`` tracked query;
+* open-document project requests do not increment snapshot/index construction
+  counters;
+* closed-file indexing uses the same builder and produces the same export and
+  occurrence identities as an equivalent open document;
+* project-index and cache types contain owned records only, with no live Rowan
+  red nodes or tokens;
+* every persisted pointer is generation-qualified and parser-target-aware;
+* protocol document-version changes with unchanged normalized text retain the
+  Salsa parse/index memo while still advancing publication freshness;
+* definition, references, workspace symbols, inherited members, and hierarchy
+  consume one integrated persisted index rather than ad hoc source traversal.
+
+The 1,000-file gate must report parser, red-root/index construction, cache
+reuse, background indexing, and request latency separately.  A cache hit which
+reconstructs a parallel syntax index does not count as reuse.
 
 Milestone 3 exit gate
 ---------------------
@@ -223,7 +330,21 @@ include:
   explicit result;
 * unrelated workspace changes do not invalidate an indexed file's in-flight
   request;
+* M3.13's one-red-root, owned-record, and no-live-node invariants are enforced
+  by counters and source/dependency-boundary tests;
+* unchanged open or cached files have zero additional parser or index
+  construction on definition, references, workspace-symbol, member, and
+  hierarchy requests;
+* equal project source/configuration queries return the same tracked result
+  identity, while changed dependencies invalidate only their reachable
+  dependants;
+* a project cache schema change invalidates only records whose schema differs
+  and cannot downgrade to an unqualified range/name lookup;
+* every newly implemented user-visible capability updates
+  ``tools/vscode/README.md`` in the same change;
+* M1-R13 and M2-R23 extension-host evidence passes before project indexing;
 * a real 1,000-file benchmark or an explicitly blocked environment reason.
 
-An implementation which passes only because helpers are called directly does
-not satisfy Milestone 3.
+An implementation which passes only because helpers are called directly, which
+creates a second project syntax index, or which stores/resolves live red nodes
+does not satisfy Milestone 3.

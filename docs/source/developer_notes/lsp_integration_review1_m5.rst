@@ -12,6 +12,51 @@ review discipline which apply here.
 Milestone 5 remediation
 =======================
 
+Salsa and red-tree baseline
+---------------------------
+
+Refactoring correctness depends on the Salsa identity/index boundary.  Rename,
+references, file operations, code actions, syntax fixes, and code lenses must
+operate on owned results from tracked symbol and occurrence queries, not on
+freshly rediscovered source text, a second red tree, or position-keyed
+response caches.
+
+The Milestone 5 implementation must:
+
+* prepare targets from the cached resolver and generation-qualified identity;
+* collect references from M3's persisted semantic occurrence graph;
+* obtain diagnostic, operator, delimiter, and declaration ranges from the
+  shared syntax facade and snapshot index;
+* retain no live ``SyntaxNode`` or ``SyntaxToken`` in action/lens/rename
+  resolve data or asynchronous tasks;
+* reject stale operation data by document version, source fingerprint, parser
+  target version, project index generation, and diagnostic fingerprint;
+* perform exact simulation against text plus the canonical tracked
+  parse/syntax-index queries;
+* use at most one fresh parse/one-red-root snapshot analysis for each complete
+  candidate document simulation, never one parse per proposed edit or symbol;
+* represent each simulated candidate as a new normalized source/target input
+  in a simulation Salsa view, allowing repeated proposed states to reuse parse
+  and analysis results without modifying live document inputs.
+
+A simulated edit is a new parse generation.  Any resulting syntax pointers
+belong only to that simulated snapshot and must not be substituted into the
+original document state.  The returned workspace edit contains owned source
+ranges and URIs only.  Protocol action/resolve IDs and document versions are
+freshness records outside Salsa; they must select, not become dependencies of,
+the underlying tracked analysis.
+
+M5 precondition: refactor only modeled implicit and explicit IDs
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Rename and code assistance must distinguish declarations from synthetic
+implicit names.  Attached ``enamldef`` IDs and child IDs are explicit
+declarations and may be rename targets only when their identity and complete
+reference set are sound.  ``self`` and notification ``change`` are implicit
+context names; ``prepareRename`` must reject them rather than inventing a
+rename declaration.  Code actions and syntax fixes must not replace or
+remove these names while editing nearby operators or child headers.
+
 M5.1: Implement refactoring methods on the Tower-LSP backend
 -------------------------------------------------------------
 
@@ -60,6 +105,10 @@ Cross-file support must:
 Apply edits in reverse position order only after exact edit simulation.
 Unicode and multiple-occurrence-on-one-line fixtures must compare complete
 post-edit text.
+
+All edits for one target in one candidate document are simulated in one
+tracked candidate analysis.  A provider must not create a query keyed by every
+individual proposed edit or by every symbol occurrence.
 
 M5.4: Produce conflict errors without partial edits
 ---------------------------------------------------
@@ -116,7 +165,7 @@ For delimiter, colon, operator, and empty-body fixes:
 * base indentation on the target Rowan node;
 * place ``pass`` one level inside an Enaml child;
 * replace exact token ranges, not lines of similar text;
-* apply the action in a temporary snapshot;
+* apply the action in a temporary source input and query result;
 * reparse and reject the action if the target diagnostic remains or unrelated
   diagnostics are introduced.
 
@@ -139,6 +188,10 @@ resolve data.  On resolution:
 * recompute or load the referenced semantic data;
 * construct the complete workspace edit atomically;
 * emit no partial edits on failure.
+
+Resolve data must be owned and serializable.  It may name a Salsa source key,
+symbol identity, diagnostic fingerprint, and project revision, but must not
+contain a database handle, tracked-object lifetime, red node, or red token.
 
 M5.11: Derive code lenses from indexed references
 -------------------------------------------------
@@ -175,6 +228,47 @@ For every refactoring and assistance action:
 * parse and, where appropriate, reanalyze the result;
 * verify the operation is reachable by the advertised protocol method.
 
+M5.14: Prove refactoring consumes the canonical identity/index pipeline
+-----------------------------------------------------------------------
+
+Add a shared operation-validation layer before edits or actions are returned:
+
+#. resolve the requested occurrence from the snapshot index;
+#. load the complete target identity and semantic occurrence set;
+#. validate completeness, document/project generations, and conflicts;
+#. construct one owned dry-run edit model;
+#. simulate every affected candidate document through the canonical
+   tracked parse/syntax-index queries;
+#. recheck identities, diagnostics, and exact resulting text;
+#. serialize only owned edits, URIs, and versioned resolve data.
+
+Construction-iteration and source/dependency-boundary tests must prove:
+
+* prepare-rename, rename, code actions, file moves, syntax fixes, and lenses
+  do not execute the original source key's red-root or token/symbol-index
+  queries again;
+* operation implementation modules contain no whole-tree spelling scan,
+  line-based edit, or ``parse.syntax()`` outside the canonical simulation
+  boundary;
+* one candidate document simulation performs exactly one red-root build, one
+  node pass, and one token pass;
+* repeated or equivalent edits in one document share that one simulated Salsa
+  result;
+* action/lens/rename resolve data contains no live red cursor and is invalid
+  after any required snapshot or project generation changes;
+* unrelated documents do not invalidate a valid operation;
+* stale, ambiguous, and incomplete operations return an error or no-op without
+  performing a speculative edit on the live document;
+* resolving an action or lens does not mutate the live analysis database until
+  the caller independently accepts and publishes a document/workspace change;
+* unrelated project inputs do not cancel or invalidate a live operation
+  unless one of its declared tracked dependencies changed.
+
+Milestone 5 performance tests must measure identity lookup, occurrence
+collection, edit simulation, and post-edit reanalysis separately.  The
+operation must remain bounded by the affected identity and document edit set;
+it must not degrade into a workspace-wide name or source rescan.
+
 Milestone 5 exit gate
 ---------------------
 
@@ -202,4 +296,21 @@ applied in tests.  In particular:
   rename, action, or lens result;
 * all applied edits and ranges remain exact on normalized BOM/CRLF/Unicode
   source;
+* M5.14 proves zero additional syntax/index construction for the original
+  snapshot and exactly one canonical simulation build per candidate document;
+* equivalent candidate text reuses the same Salsa parse/index results, while
+  operation freshness remains governed by document/project generations;
+* no operation carries a live red node or unqualified syntax pointer into
+  asynchronous resolve state, project cache data, or workspace edits;
+* rename distinguishes explicit attached IDs from implicit ``self``/``change``
+  and never edits a synthetic context name;
+* fixtures cover a rename from an attached Enaml ID through sibling references
+  and a separate null result for ``self`` and notification ``change``;
+* every rename, action, move, fix, and lens is demonstrated through its typed
+  Tower-LSP method and, where exposed by VS Code, through an extension-host
+  request or command;
+* stale and unrelated-document overlap tests prove the operation generation
+  checks independently;
+* newly advertised refactoring/configuration features are added to the
+  supported-feature table in ``tools/vscode/README.md`` in the same change;
 * a passing "nonempty edit/action" assertion is insufficient.

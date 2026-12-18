@@ -1063,4 +1063,106 @@ Validation observed:
 
 M2-R8 through M2-R22 are closed.  The Milestone 2 red-tree, semantic-identity,
 performance, and protocol exit requirements are satisfied by the cumulative
-implementation and evidence above.  M3 is no longer blocked by Milestone 2.
+implementation and evidence above, subject to the Enaml declaration-scope
+regressions in M2-R23.
+
+M2-R23: Model attached Enaml IDs and notification-block implicit names
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Manual VS Code use identified declaration and scope behavior which is not
+proved by the existing synthetic fixtures.  This remediation is required
+before Milestone 3 even though the single-red-root architecture is preserved.
+
+The symbol table must explicitly model:
+
+* the optional identifier attached to an ``enamldef`` header, for example
+  ``enamldef Main(Window): main:``;
+* explicit child IDs, for example ``Label: title:``;
+* generated template-instantiation IDs and any alias/exposure rules associated
+  with them;
+* implicit ``self`` in Enaml binding and notification contexts;
+* the implicit ``change`` parameter in notification bindings using ``::``;
+* the applicable lexical visibility of each name in the declaration owner,
+  child body, sibling binding expressions, constraints, and surrounding
+  Enaml scope.
+
+Member access must be receiver-aware.  A token in an ``AttrExpr`` is not an
+ordinary use of the member spelling.  Use the cached receiver expression and
+resolved receiver identity to select the member on:
+
+* implicit ``self`` and explicit ``self.member``;
+* an explicit Enaml child or attached component ID;
+* an inherited component member;
+* a statically known Enaml definition or template receiver.
+
+When the receiver is unresolved or dynamic, the member remains explicitly
+dynamic/unknown; do not report the member as a same-spelled lexical name from
+another scope.  When the receiver and member identity are known, hover,
+definition, highlights, completion, and semantic tokens must agree on the
+member declaration and must not alternate between resolved and unresolved
+classifications.
+
+Attached IDs are declarations with an exact token range and deterministic
+identity.  They are not unknown dynamic names.  A declaration occurrence,
+definition occurrence, and use occurrence must remain distinct, while
+resolution selects one semantic identity.
+
+``self`` must resolve as the implicit component object without requiring an
+explicit declaration.  It must not be reported as unknown dynamic merely
+because the expression occurs in a multiline ``::`` block.  ``change`` is
+available only in notification-binding contexts; it must not leak into other
+bindings, ordinary Python scopes, or unrelated child bodies.
+
+For both inline and multiline notification handlers:
+
+* ``self`` has implicit-object identity;
+* ``change`` has the notification-argument identity;
+* member access on either name uses that semantic base;
+* hover, definition where sound, highlights, completion, semantic tokens, and
+  parent-scope analysis agree.
+
+Add real Enaml fixtures using:
+
+* ``enamldef Main(Window): main:`` followed by ``main.counter`` and ``self``;
+* an explicit child ID referenced by a sibling binding or constraint;
+* an anonymous child whose type is a symbol but not an ID;
+* inline and block ``clicked ::`` handlers using ``self`` and ``change``;
+* repeated ``child.member`` access and ``self.member`` access in one Enaml
+  body;
+* a same-named lexical local which must not capture either member access;
+* a same-named ordinary Python local to prove notification-only visibility
+  does not leak;
+* keyword-capable IDs and Unicode before each exact range.
+
+Protocol and extension-host evidence must assert exact semantic token types,
+resolved hovers/completions, non-dynamic diagnostics, highlights, and
+definition/selection behavior.  The fixture must fail if any attached ID,
+``self``, or ``change`` is emitted as ``unknownDynamic`` or ``unresolvedName``.
+
+Milestone 2 completion amendment
+--------------------------------
+
+M2-R8 through M2-R22 remain closed.  M2-R23 is now open and blocks Milestone 3.
+The Milestone 2 exit condition is not satisfied until M2-R23's unit,
+Tower-LSP, executable, and VS Code extension-host fixtures pass.  M3 must not
+begin by treating M2 IDs or notification handler names as project-dynamic
+records.
+
+M2-R23 implementation re-review: 2026-12-17
+------------------------------------------
+
+M2-R23 is closed.  Attached ``enamldef`` IDs and child IDs are indexed with
+exact declaration ranges and visible from their enclosing Enaml body.
+Notification ``::`` operator ranges supply the implicit ``change`` parameter,
+while ``self`` resolves as the implicit component object.  Receiver/member
+access is cached from the single red-root analysis and is reused by semantic
+tokens, hover, and definition.  Known child members now have stable member
+roles; unresolved receivers remain conservatively dynamic.
+
+Validation observed:
+
+* attached ID declaration and use resolution;
+* notification ``self`` and ``change`` semantic tokens and resolution;
+* stable ``child.member`` semantic-token, hover, and definition results;
+* no dynamic/unresolved token for the tested implicit names;
+* VS Code extension-host evidence for attached IDs and notification intrinsics.

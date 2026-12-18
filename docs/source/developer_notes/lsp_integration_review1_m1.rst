@@ -548,6 +548,62 @@ analysis-start marker and then assert there is no normal stale payload.
 Do not close this item with nonempty checks, one-member searches, or partial
 parent assertions.
 
+M1-R13: Prove extension-visible keywords and document symbols
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Passing helper and in-process token/symbol tests is insufficient if VS Code
+does not display the expected result.  Add a real extension-host fixture which
+opens representative Enaml syntax and executes VS Code's semantic-token and
+document-symbol providers.
+
+Keyword classification must be syntax-first.  A word recognized by the parser
+as a Python keyword, including ``else``, ``elif``, ``finally``, ``except``,
+``pass``, ``and``, ``or``, and ``not``, must be classified as a keyword before
+name resolution can classify it as unresolved or dynamic.  The same spelling
+used as an identifier-capable Enaml declaration name remains a structural
+declaration where Rowan explicitly permits it.
+
+Document symbols must be non-empty for a complete document and must include
+the exact hierarchy represented by the Rowan body:
+
+* module-level ``enamldef``, template, Python function, and Python class;
+* named Enaml definitions and explicit IDs;
+* nested child definitions and their explicit IDs;
+* attr/event/const/alias declarations;
+* bindings and declarative functions;
+* malformed top-level declarations with conservative fallback names.
+
+The extension-host fixture must assert:
+
+* ``else`` and the other reserved words have the advertised
+  ``pythonKeyword`` semantic type;
+* no keyword token is classified as ``unknownDynamic`` or ``unresolvedName``;
+* ``vscode.executeDocumentSymbolProvider`` returns the complete expected
+  hierarchy, kinds, ranges, and selection ranges;
+* Outline remains present after an edit and after server restart;
+* parser, executable-protocol, and VS Code observations agree for the same
+  source.
+
+Folding is included in the same extension-visible baseline proof.  A direct
+child inside an ``enamldef`` must fold from the child header through the last
+content line of its body.  This is distinct from folding a child nested inside
+another child.  The fixture must include and assert all of:
+
+* the enclosing ``enamldef`` body;
+* a direct child with a concrete ID;
+* a direct anonymous child;
+* a grandchild nested inside a child;
+* an incomplete direct child body whose ``DEDENT`` is missing.
+
+Use VS Code's folding provider and the executable protocol to assert exact
+start/end lines, not merely a nonempty fold list.  A nested-child fold must not
+be accepted as evidence for the missing direct-child fold.  M1 is incomplete
+if any requested direct-child range is absent, duplicated with the enclosing
+definition's range, or terminates before the direct child's final content line.
+
+M1-R13 is a blocker even when M1 helper tests, subprocess document-symbol
+tests, folding helpers, or parser diagnostics pass independently.
+
 Milestone 1 third-review summary
 -------------------------------
 
@@ -579,7 +635,32 @@ Observed validation:
 * formatting and Clippy completed;
 * ``git diff --check`` passed.
 
-The Milestone 1 exit condition remains unmet until M1-R8 through M1-R12 are
-closed.  The known snapshot-build/index construction latency remains tracked
-in Milestone 2 and must not be used as a reason to skip these M1 correctness
-and exactness tests.
+The Milestone 1 exit condition remains unmet until M1-R8 through M1-R13 are
+closed.  Manual extension behavior which lacks a keyword or Outline result is
+direct evidence that an earlier helper-only closure is incomplete.  The known
+snapshot-build/index construction latency remains tracked in Milestone 2 and
+must not be used as a reason to skip these M1 correctness and exactness tests.
+
+M1-R13 implementation re-review: 2026-12-17
+-------------------------------------------
+
+M1-R13 is closed.  Semantic-token classification checks reserved Enaml and
+Python keywords before dynamic/unresolved name states.  Folding now computes
+the final meaningful line of the direct child body instead of leaking through
+trailing whitespace into the next sibling.  The owned document-symbol index
+preserves the complete direct/nested child hierarchy.  The VS Code manifest
+maps every custom semantic token type to a TextMate scope so the active theme
+cannot render a correctly classified custom role as ordinary foreground text.
+Implicit ``self`` uses the dedicated ``implicitSelf`` token rather than the
+generic ``variable`` role.
+
+Validation observed:
+
+* library tests cover ``else``, direct named child folding, anonymous direct
+  child folding, nested child folding, and complete Outline hierarchy;
+* the executable server and VS Code 1.85 extension host return the same
+  semantic-token, document-symbol, and folding results;
+* manifest tests assert the ``pythonKeyword``, ``attributeUse``, and
+  ``implicitSelf`` TextMate scope mappings;
+* the extension-host fixture opens a real Enaml file and asserts nonempty
+  Outline, direct and nested folds, and the ``pythonKeyword`` token.
