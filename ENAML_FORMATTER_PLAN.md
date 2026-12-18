@@ -434,7 +434,440 @@ formatter rejects them before formatting, while the Enaml lexer supports their
 declared Python source encodings. Differential testing for these files must use
 temporary paths or compare after lossless decoding to UTF-8.
 
-### 7.4 Semantic preservation
+### 7.4 CST tooling enablement plan
+
+The formatter should not build formatter-specific syntax queries over raw
+`SyntaxKind` values. The next parser/formatter boundary must provide:
+
+1. typed CST nodes and fields;
+2. a checked, generated API rather than manually duplicated accessors;
+3. structured list and comment iteration;
+4. inspection and regression tooling for reviewing parser-shape changes; and
+5. a migration path from the current positional token scans.
+
+This work is syntax tooling, not AST lowering. It must preserve every token and
+trivia item in the Rowan tree. Semantic AST construction remains in
+`crates/enaml-ast`.
+
+#### 7.4.1 CST API source of truth
+
+Add a machine-readable syntax specification, for example
+`crates/enaml-syntax/syntax_nodes.toml`, plus a small `cargo xtask syntax`
+generator.
+
+The specification declares:
+
+```toml
+[[nodes]]
+name = "WithStmt"
+kind = "WithStmt"
+fields = [
+  { name = "items", node = "WithItem", collection = "separated" },
+  { name = "body", node = "Suite", required = true },
+]
+tokens = [
+  { name = "with", kind = "Keyword", text = "with" },
+  { name = "open", kind = "LParen", optional = true },
+  { name = "close", kind = "RParen", optional = true },
+  { name = "colon", kind = "Colon" },
+]
+
+[[nodes]]
+name = "FormattedStringField"
+kind = "FStringField"
+fields = [
+  { name = "expression", node = "Expr", required = true },
+  { name = "debug_equals", token = "Equal", optional = true },
+  { name = "conversion", node = "FormatConversion", optional = true },
+  { name = "format_spec", node = "FormatSpec", optional = true },
+]
+tokens = [
+  { name = "open", kind = "LBrace" },
+  { name = "close", kind = "RBrace" },
+]
+```
+
+The exact format is less important than these required capabilities:
+
+- node names map one-to-one to `SyntaxKind`;
+- fields declare cardinality: optional, required, repeated, or separated
+  repeated;
+- fields may contain a node enum such as `Expr`, `Stmt`, or `Pattern`;
+- tokens are explicit and can be recovered by role, not by child position;
+- the generator verifies that every referenced kind exists; and
+- `cargo xtask syntax --check` fails CI when generated output is stale.
+
+The generated file, `crates/enaml-syntax/src/generated_nodes.rs`, exposes:
+
+```rust
+pub trait AstNode {
+    fn cast(node: SyntaxNode) -> Option<Self>
+    where
+        Self: Sized;
+
+    fn can_cast(kind: SyntaxKind) -> bool;
+    fn syntax(&self) -> &SyntaxNode;
+}
+```
+
+Each typed node then gets:
+
+- `cast`, `can_cast`, and `syntax`;
+- typed field accessors;
+- typed child iteration;
+- required-token accessors;
+- an `AstSeparatedList<T>` for comma-separated structures; and
+- a union enum for syntax alternatives such as `Expr` and `Pattern`.
+
+Do not expose an accessor whose implementation searches by incidental child
+position. If a parser node cannot describe a field unambiguously, the parser
+shape must be improved first.
+
+#### 7.4.2 List and field primitives
+
+Add a shared `AstSeparatedList<T>` abstraction:
+
+```rust
+impl<T: AstNode> AstSeparatedList<T> {
+    pub fn elements(&self) -> impl Iterator<Item = T>;
+    pub fn separators(&self) -> impl Iterator<Item = SyntaxToken>;
+    pub fn trailing_comma(&self) -> bool;
+    pub fn iter_with_separators(&self)
+        -> impl Iterator<Item = SeparatedElement<T>>;
+}
+```
+
+It must support:
+
+- call arguments;
+- function and template parameters;
+- `with` items;
+- tuple and list displays;
+- type parameters;
+- mapping, class-pattern, and sequence-pattern fields; and
+- target and pattern lists.
+
+The list node owns its opening and closing delimiters, comma list, and
+trailing-comma state. In particular:
+
+- a magic trailing comma must be observable without scanning backwards;
+- comments between an item and comma are retained as trivia attached to the
+  list item; and
+- parenthesized and unparenthesized forms are distinguishable from typed
+  fields.
+
+Add tests for empty lists, singleton lists, singleton tuples, empty trailing
+commas, comments, multiline lists, and missing delimiters in invalid syntax.
+
+#### 7.4.3 Parser-shape improvements required by formatter work
+
+Implement these changes in small parser commits. Each commit adds both a CST
+snapshot and typed-accessor tests.
+
+##### A. Match patterns
+
+`parse_match_stmt` currently places the entire pattern into a raw `Pattern`
+node. The existing specialized kinds (`LiteralPattern`, `ClassPattern`,
+`SequencePattern`, `MappingPattern`, `AsPattern`, and `OrPattern`) are not
+currently sufficient because the parser does not construct them recursively.
+
+Replace the token loop with recursive pattern parsing:
+
+- `OrPattern`: alternatives plus `Pipe` separators;
+- `AsPattern`: pattern, `as`, and capture target;
+- `LiteralPattern`: signed and complex literal structure;
+- `ValuePattern`: qualified name;
+- `CapturePattern` and `WildcardPattern`;
+- `GroupPattern`: explicit parentheses;
+- `SequencePattern`: opening delimiter, separated pattern list, closing
+  delimiter, and trailing comma;
+- `MappingPattern`: key/value entries and double-star rest;
+- `ClassPattern`: class expression, positional list, and keyword list;
+- `KeywordPattern`: name, `=`, and pattern; and
+- `PatternList`: shared separated-list wrapper.
+
+Typed access must distinguish:
+
+- a sequence pattern from ordinary grouping;
+- an unparenthesized tuple pattern from a parenthesized expression;
+- a class pattern's parentheses from a `GroupPattern`;
+- the pattern from the `if` guard; and
+- a redundant group from a semantically required group.
+
+##### B. Targets and target lists
+
+The parser currently represents several targets by combinations of expression
+nodes, `Target`, `TupleExpr`, and unstructured token children.
+
+Add:
+
+- a `TargetList` wrapper wherever more than one target is legal;
+- `Target` as a typed union over name, attribute, subscript, list, tuple, and
+  star target;
+- `StarTarget` with the star token and operand fields;
+- explicit list/tuple delimiter fields; and
+- an `is_parenthesized` accessor plus `has_trailing_comma`.
+
+Use these nodes in:
+
+- assignments and chained assignments;
+- `for` and async `for`;
+- comprehensions;
+- `with ... as ...`;
+- `del`; and
+- template targets and starred Enaml template identifiers.
+
+This lets the formatter decide `i,` versus `(i,)` without guessing from the
+preceding token text.
+
+##### C. `with` statements
+
+Keep `WithStmt` and `AsyncWithStmt` but add a dedicated `WithItemList`:
+
+- each `WithItem` exposes `context_expr` and optional `target`;
+- the list exposes whether the original form was parenthesized;
+- the list owns its separators and trailing comma; and
+- the formatter can decide whether parentheses are required after measuring
+  the complete list.
+
+##### D. Calls and arguments
+
+`CallExpr` currently contains arguments as direct token/expression children.
+Add `ArgumentList` and an `Argument` union:
+
+- positional expression;
+- keyword name, `=`, and value;
+- iterable unpacking `*expr`;
+- dictionary unpacking `**expr`;
+- generator expression; and
+- comma/trailing-comma state.
+
+The same list formatter can then serve calls, base lists, template
+instantiations, decorators, and class definitions.
+
+##### E. PEP 695 type parameters
+
+The `TypeParamList` and `TypeParam` nodes exist but must expose:
+
+- the complete bracketed list;
+- parameter kind: ordinary, `*Ts`, or `**P`;
+- name token;
+- optional bound/default node;
+- comma/trailing-comma state; and
+- attachment to the preceding declaration name.
+
+Generic function, class, and type-alias formatters must all consume the same
+typed list API.
+
+##### F. Plain strings, formatted strings, and adjacent literals
+
+Keep the source spelling lossless but add literal structure:
+
+- `StringLiteral` fields for prefix, quote style, delimiter width, and body;
+- `StringPrefix` without changing the original token text;
+- `StringConcat` with a typed sequence of literal parts;
+- replacement field expression;
+- debug `=` marker;
+- conversion `!` marker and conversion character;
+- format-spec node with literal segments and nested replacement fields; and
+- the complete opening and closing delimiter.
+
+This requires lexer/parser coordination: the formatter needs the lexical
+prefix and quote boundaries, but no semantic string evaluation belongs in the
+lexer.
+
+String folding is permitted only when:
+
+- the resulting prefix semantics are unchanged;
+- quote escaping cannot change the value;
+- bytes strings are not merged with text strings;
+- raw/f-string/t-string constraints remain valid; and
+- comments or suppressed regions do not cross the fold.
+
+##### G. Suites and comment ownership
+
+Keep comments as Rowan trivia, but add a `TriviaMap` built by the syntax crate:
+
+```rust
+pub struct Comment {
+    pub token: SyntaxToken,
+    pub owner: CommentOwner,
+    pub position: CommentPosition,
+}
+
+pub enum CommentPosition {
+    Leading,
+    Trailing,
+    Dangling,
+}
+```
+
+Ownership is resolved using typed suite and clause boundaries:
+
+- suite-leading comments and type comments;
+- comments after a clause header but before its body;
+- trailing comments on headers and simple statements;
+- comments after `except*` and before the next outer statement;
+- comments inside empty delimiters and lists; and
+- `fmt: off`, `fmt: on`, and `fmt: skip` directives.
+
+The formatter must not infer ownership merely from the immediately previous
+token.
+
+#### 7.4.4 CST inspection tools
+
+Add `crates/enaml-parser/src/bin/enaml-cst.rs` and retain `validate_rule` for
+grammar debugging.
+
+Initial commands:
+
+```console
+cargo run -p enaml-parser --bin enaml-cst -- path/to/source.py
+cargo run -p enaml-parser --bin enaml-cst -- path/to/source.enaml --typed
+cargo run -p enaml-parser --bin enaml-cst -- path.py --kind Pattern --ranges
+cargo run -p enaml-parser --bin enaml-cst -- path.py --comments
+cargo run -p enaml-parser --bin enaml-cst -- before.py after.py --diff
+```
+
+Supported output:
+
+- indented lossless dump;
+- JSON dump for scripts;
+- byte and line/column ranges;
+- typed field/value report;
+- recognized comment owners;
+- parser diagnostics; and
+- structural diff that normalizes trivia and whitespace.
+
+`--typed` is the primary review mode: it prints field names and values rather
+than only `SyntaxKind`s. A formatter rule is not ready for review until the
+corresponding `--typed` output makes every decision input obvious.
+
+#### 7.4.5 CST generation and invariant tests
+
+Add these checks:
+
+1. `cargo xtask syntax`
+   - validates the specification;
+   - regenerates typed wrappers; and
+   - updates no unrelated files.
+
+2. `cargo xtask syntax --check`
+   - fails if generated code is stale.
+
+3. `cargo test -p enaml-syntax`
+   - verifies every generated wrapper casts only its declared kinds;
+   - verifies required fields on valid fixtures;
+   - verifies optional fields are absent where expected; and
+   - verifies typed traversal is lossless.
+
+4. `cargo test -p enaml-parser`
+   - adds one focused CST snapshot for every shape in the syntax work queue;
+   - reparses every valid fixture; and
+   - checks parser text reconstruction.
+
+5. `cargo test -p enaml-formatter`
+   - requires formatter rules to consume typed node APIs;
+   - retains corpus idempotence and Ruff differential checks; and
+   - reports the first structural field mismatch, not only a text diff.
+
+For a new parser node, the review checklist is:
+
+- all fields are named;
+- delimiters and separators have stable accessors;
+- comments remain lossless;
+- typed access does not reinterpret source text;
+- invalid recovery still terminates and preserves text; and
+- the formatter can make its rule without a raw-child-position scan.
+
+#### 7.4.6 Formatter migration workflow
+
+Once the tooling exists, implement one node family at a time:
+
+1. Choose a Ruff mismatch family and minimize it to one fixture.
+2. Inspect it:
+
+   ```console
+   cargo run -p enaml-parser --bin enaml-cst -- sample.py --typed --ranges
+   ```
+
+3. If a required field is absent or ambiguous, add the parser node first.
+4. Update `syntax_nodes.toml` and regenerate:
+
+   ```console
+   cargo xtask syntax
+   cargo xtask syntax --check
+   ```
+
+5. Add:
+   - one typed-accessor unit test;
+   - one CST snapshot; and
+   - one Ruff differential fixture.
+
+6. Implement the formatter rule against generated accessors:
+
+   ```rust
+   let params = function.type_parameters()?;
+   let list = params.parameters();
+   format_separated_list(list, "[]");
+   ```
+
+   Formatter code must not contain code such as:
+
+   ```rust
+   children().nth(2).unwrap()
+   ```
+
+7. Run:
+
+   ```console
+   cargo test -p enaml-parser
+   cargo test -p enaml-syntax
+   cargo test -p enaml-formatter --test corpus
+   cargo test -p enaml-formatter --test ruff_compat
+   ```
+
+8. Use the corpus report to identify which fixture count moved from mismatch
+   to exact, then commit the parser shape and formatter rule separately when
+   practical.
+
+#### 7.4.7 Delivery order
+
+1. **Typed CST foundation**
+   - syntax specification;
+   - generated wrappers;
+   - `AstSeparatedList`;
+   - inspector;
+   - CI generation check.
+
+2. **Comment and suite ownership**
+   - `TriviaMap`;
+   - type comments;
+   - dangling comments;
+   - `except*` comment boundaries.
+
+3. **Structured lists**
+   - arguments, with items, targets, and type parameters;
+   - fixes the `with`, target, and PEP 695 mismatch families.
+
+4. **Recursive patterns**
+   - build all existing pattern node kinds;
+   - fixes spacing and parentheses first, then long-list wrapping.
+
+5. **String literal structure**
+   - prefix/quote/body fields;
+   - formatted-string replacement fields and format specs;
+   - adjacent literal folding.
+
+6. **Document IR cutover**
+   - migrate the formatter from token-state output to `group`/`line` documents;
+   - use the now-typed list and comment APIs to select flat or expanded output.
+
+The document IR and CST tooling are interdependent, but they should remain
+separate crates/modules. The CST APIs describe syntax; the document IR decides
+layout. This prevents parser additions from embedding Ruff policy.
+
+### 7.5 Semantic preservation
 
 For Python-only sources:
 
@@ -450,7 +883,7 @@ For Enaml:
 Comments and formatter suppression regions receive separate preservation checks
 because they are not represented in the semantic AST.
 
-### 7.5 Corpus tests
+### 7.6 Corpus tests
 
 Run the formatter over:
 
