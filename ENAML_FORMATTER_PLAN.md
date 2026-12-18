@@ -373,8 +373,8 @@ production formatter or LSP.
 At the milestone-4 implementation boundary, the valid Python corpus has 159
 fixtures. The formatter is:
 
-- byte-for-byte identical to Ruff 0.17.0 for 105 fixtures;
-- parseable and idempotent but different in layout for 51
+- byte-for-byte identical to Ruff 0.17.0 for 137 fixtures;
+- parseable and idempotent but different in layout for 19
   fixtures;
 - unable to be compared through Ruff's stdin interface for 3 Latin-1 fixtures.
 
@@ -1487,6 +1487,18 @@ multiline expressions.
 
 Commit parser shape, AST/LSP migration, and formatter behavior separately at
 each step so a CST change can be reviewed without formatter churn.
+
+###### Implementation status
+
+- `TargetList` is implemented for assignment, `for`/`async for`, and `del`.
+- Target, PEP-695, and string post-layout rules are implemented for their
+  measured Ruff fixtures.
+- AST target lowering and PEP-695 lowering consume the shared typed nodes.
+- `enaml-cst` exposes target and PEP-695 typed fields.
+- The 64-fixture target/string/PEP-695 tranche passes 64/64 against Ruff
+  0.17.0.
+- Recursive match-pattern construction remains deferred because it did not
+  pass the full pattern corpus safely.
 
 ### 7.5 Semantic preservation
 
