@@ -166,6 +166,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "enaml-formatter"
+version = "0.1.0"
+dependencies = [
+ "enaml-parser",
+ "enaml-syntax",
+]
+
+[[package]]
 name = "enaml-lexer"
 version = "0.1.0"
 dependencies = [

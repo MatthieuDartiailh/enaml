@@ -6,5 +6,6 @@ members = [
     "crates/enaml-parser",
     "crates/enaml-ast",
     "crates/enaml-lsp",
+    "crates/enaml-formatter",
 ]
 resolver = "2"
