@@ -1075,6 +1075,419 @@ while semantic meaning and output representation remain local to each
 consumer. A consumer-specific type must not be moved to `enaml-syntax` merely
 because two consumers need similar data.
 
+#### 7.4.12 Strings, targets, and PEP 695 implementation plan
+
+The next parity tranche contains 32 Ruff 0.17 fixtures:
+
+- 22 plain, f-string, and t-string fixtures;
+- 5 statement/target fixtures: `for`, `async for`, `del`, `return`, and
+  `try` exception tuples; and
+- 5 PEP 695 type-parameter fixtures.
+
+These are not independent token-spacing fixes. Each family requires a small
+parser-shape contract, typed accessors shared by AST/LSP/formatter, and a
+document-IR formatter rule. The current token printer should remain unchanged
+until all typed fields and their differential fixtures pass.
+
+##### A. String literal structure
+
+The lexer already preserves the required source distinctions:
+
+- a plain string is one `String` token;
+- an f-string is `FStringStart`, `FStringMiddle`, `FStringField`, and
+  `FStringEnd`;
+- a t-string has the corresponding `TString*` kinds; and
+- `StringConcat` already groups adjacent literal nodes.
+
+Do not split the lexer token stream merely for formatting. Add syntax helpers
+which interpret those lossless tokens, plus parser nodes only where a semantic
+field boundary is currently ambiguous.
+
+Add these typed nodes or typed views:
+
+```rust
+StringLiteral {
+    source: SyntaxToken,
+    prefix: StringPrefix,
+    quote: QuoteStyle,
+    delimiter_width: DelimiterWidth,
+}
+
+FormattedString {
+    opening: SyntaxToken,
+    parts: Vec<FormattedStringPart>,
+    closing: SyntaxToken,
+}
+
+FormattedStringPart = LiteralPart | FStringField | TStringField
+
+FormattedField {
+    expression: Expr,
+    debug_marker: Option<SyntaxToken>,
+    conversion: Option<FormatConversion>,
+    format_spec: Option<FormatSpec>,
+}
+```
+
+`StringPrefix`, `QuoteStyle`, and `DelimiterWidth` are syntax metadata derived
+from token text. They must not reconstruct or evaluate a literal value.
+
+Parser changes:
+
+1. Make `FStringField` and `TStringField` consume and own:
+   - the opening `{`;
+   - the replacement expression;
+   - the debug `=` token and its source range;
+   - the conversion `!` marker;
+   - the format-spec `:` marker;
+   - nested replacement fields; and
+   - the closing `}`.
+
+2. Add `FormatSpec` structure:
+   - delimiter `:`;
+   - a sequence of literal `FStringMiddle`/`TStringMiddle` parts;
+   - nested formatted fields; and
+   - exact order and source ranges.
+
+3. Keep `FormatConversion` as a node, but expose:
+   - marker token;
+   - conversion identifier; and
+   - a compact span from `!` through the identifier.
+
+4. Keep `StringConcat` as the semantic owner of adjacent literals. Expose:
+   - an ordered `StringPart` list;
+   - whether all parts are bytes;
+   - whether any part is f-string/t-string/raw;
+   - each part's prefix and delimiter; and
+   - source gaps/trivia between parts.
+
+No adjacent strings are folded until the typed parts prove semantic
+compatibility:
+
+- bytes cannot merge with text or formatted strings;
+- raw and non-raw values may merge only after value-preserving escape checks;
+- comments or suppressed regions between parts block folding;
+- t-strings use the same document structure but retain the `t` prefix and
+  interpolation node kind; and
+- `u` prefix removal is applied only to a plain text string when Python
+  semantics are unchanged.
+
+###### Formatter rules
+
+Add `python/strings.rs` consuming the typed literal API:
+
+1. **Quote selection**
+   - use double quotes for plain and formatted strings;
+   - keep triple delimiters when a literal contains newline syntax;
+   - choose single quotes or retain the source delimiter when double quotes
+     would require additional escaping;
+   - normalize valid prefix order for formatted raw prefixes, such as
+     `fr`/`rf`, to Ruff's stable spelling.
+
+2. **Replacement expression**
+   - format the expression using the ordinary expression document;
+   - remove whitespace after `{` before the expression;
+   - remove whitespace before `!`, `:`, and `}` except in a debug field;
+   - preserve the source expression text used by a debug `=`;
+   - for debug fields, retain only the exact debug prefix semantics while using
+     Ruff's whitespace policy.
+
+3. **Conversion and format spec**
+   - emit `!r`, `!s`, and `!a` without whitespace;
+   - emit `:` directly after expression/conversion;
+   - format fill/alignment/type text as format-spec literal segments;
+   - recursively format nested replacement fields; and
+   - do not reinterpret arbitrary format-spec literal characters.
+
+4. **Adjacent literals**
+   - flatten Ruff-compatible `StringConcat` content into one formatted literal
+     when all parts are semantically compatible;
+   - otherwise retain each part with one item per document group;
+   - never use textual concatenation as the safety proof. The AST converter's
+     literal-evaluation behavior is the semantic oracle for tests.
+
+5. **Parentheses**
+   - remove grouping around a standalone literal or adjacent literal group
+     when the enclosing expression remains one expression;
+   - retain grouping required by a tuple, call argument, or binary expression.
+
+###### Shared consumer checks
+
+- Migrate AST `formatted_debug_prefix`, `decode_formatted_middle`, and
+  `lower_fstring_field`/`lower_tstring_field` to typed parts.
+- Keep AST literal evaluation and `JoinedStr`/`TemplateStr` construction in
+  `enaml-ast`.
+- Let LSP semantic tokens consume opening, middle, field-expression, conversion,
+  and closing ranges from the same typed part iterator.
+- Add `enaml-cst --typed` examples showing:
+  - prefix/delimiter;
+  - replacement expression;
+  - debug marker;
+  - conversion; and
+  - ordered format-spec parts.
+
+The 22 exact-differential fixtures are the acceptance set. Additionally compare
+AST value equality before and after formatting for:
+
+- escaped quotes;
+- adjacent plain/f-string/t-string mixtures;
+- bytes and raw strings;
+- nested format specs;
+- multiline triple strings; and
+- quote-bearing replacement expressions.
+
+##### B. Target and target-list structure
+
+The current parser represents a comma target as `TupleExpr` wrapped by
+`Target`, while single targets and `for` targets take different structural
+paths. This is enough for AST lowering but not for formatter decisions.
+
+Add:
+
+```rust
+TargetList {
+    kind: TargetListKind, // Assignment, For, AsyncFor, Del, ReturnTuple
+    opening: Option<SyntaxToken>,
+    items: AstSeparatedList<Target>,
+    closing: Option<SyntaxToken>,
+    trailing_comma: bool,
+}
+```
+
+Extend `Target` to expose:
+
+```rust
+enum TargetKind {
+    Name,
+    Attribute,
+    Subscript,
+    Star,
+    Tuple,
+    List,
+}
+```
+
+Required parser changes:
+
+1. Introduce `TargetList` around comma-separated targets in:
+   - chained assignments;
+   - unparenthesized and parenthesized `for`/`async for` targets;
+   - `del`;
+   - `return` expression tuples; and
+   - comprehension targets.
+
+2. Wrap tuple/list target elements with typed `Target` nodes rather than
+   relying only on expression kinds.
+3. Preserve:
+   - original parentheses/brackets;
+   - comma separators;
+   - final comma;
+   - star operand; and
+   - target span excluding `in`, `=`, or the statement keyword.
+4. Keep the existing `TupleExpr`/`ListExpr` children for AST compatibility
+   during migration, then migrate `lower_target_impl` to the typed union.
+5. For `del`, share target parsing with assignment/`for` parsing; do not add a
+   delete-only grammar fork.
+
+`TargetList` must make the following questions explicit:
+
+- Is the list already parenthesized?
+- Is it semantically a tuple because of commas, not because of parentheses?
+- Is there a single starred element with a trailing comma?
+- Was the comma written after a single target (`for i, in ...`)?
+- Is this list a statement header target or a return-value tuple?
+
+Typed accessors:
+
+```rust
+Target::kind()
+Target::value()
+Target::star_token()
+TargetList::elements()
+TargetList::delimiters()
+TargetList::has_trailing_comma()
+TargetList::is_parenthesized()
+TargetList::requires_tuple_parentheses(context)
+```
+
+`requires_tuple_parentheses` is formatter policy and belongs in
+`enaml-formatter`, not in `enaml-syntax`. The CST only reports original
+structure and cardinality.
+
+###### Formatter rules
+
+Use one target-list document builder:
+
+- `for i, in values` becomes `for (i,) in values`;
+- `for (i,), in values` becomes `for ((i,),) in values`;
+- an already-parenthesized tuple without a syntactic change remains compact;
+- `del a, b` stays `del a, b`;
+- `del a, b,` becomes a multiline parenthesized del list because of magic
+  trailing comma;
+- `del (a)` becomes `del a`;
+- `return 1,` becomes `return (1,)`;
+- ordinary expression tuples use the same item-list formatter; and
+- wrapping inside `try` exception tuples reuses the same comma-list document,
+  but remains a `TupleExpr`, not a target list.
+
+The formatter must not infer singleton tuple status from textual comma lookup.
+The AST converter remains responsible for rejecting illegal targets.
+
+Acceptance fixtures:
+
+- `statements/for_statement.py`;
+- `statements/async_for_statement.py`;
+- `statements/del_statement.py`;
+- `statements/return_statement.py`;
+- `statements/try_statement.py`;
+- plus parenthesized assignment and comprehension target cases.
+
+##### C. PEP 695 type-parameter lists
+
+`TypeParamList` and `TypeParam` exist, so this family primarily needs richer
+fields and reuse rather than a new parser.
+
+Extend `TypeParam`:
+
+```rust
+enum TypeParamKind {
+    TypeVar,
+    TypeVarTuple,
+    ParamSpec,
+}
+
+TypeParam {
+    kind: TypeParamKind,
+    prefix: Option<SyntaxToken>,
+    name: SyntaxToken,
+    bound: Option<Expr>,
+    default: Option<Expr>,
+}
+```
+
+Extend `TypeParamList`:
+
+- opening `[`;
+- `AstSeparatedList<TypeParam>`;
+- closing `]`;
+- trailing comma;
+- owner kind: function, class, type alias, or nested type alias; and
+- attachment token preceding the opening bracket.
+
+Parser changes:
+
+1. Parse optional PEP 695 defaults into a `DefaultValue` child, with `=`
+   owned by that child.
+2. Stop parsing bounds/defaults by expression text scans; each field is one
+   typed child.
+3. Ensure `TypeParamList` is a direct child of each owning declaration:
+   - `FunctionDef`;
+   - `AsyncFunctionDef`;
+   - `ClassDef`;
+   - `TypeAliasStmt`; and
+   - the same Enaml/LSP visible declarations when applicable.
+4. Preserve whitespace losslessly while recording adjacency:
+   - bracket is syntactically attached to the declaration name;
+   - star/star-star tokens attach to the parameter name.
+
+Migrate AST `lower_type_params` to:
+
+```rust
+let list = TypeParamList::cast(...)?
+for param in list.parameters() {
+    match param.kind() {
+        TypeParamKind::TypeVar => ...
+        TypeParamKind::TypeVarTuple => ...
+        TypeParamKind::ParamSpec => ...
+    }
+}
+```
+
+Do not leave prefix or bound discovery in token descendants.
+
+###### Formatter rules
+
+- no space before `[` on a function, class, or type alias name:
+  `def f[T]`, `type Alias[T]`;
+- no space after `*` or `**`: `*Ts`, `**P`;
+- one space around a bound/default separator according to Ruff;
+- a short list stays flat;
+- a magic trailing comma or line-width overflow expands one parameter per
+  line;
+- a long bound/value outside the list breaks independently from the type
+  parameter list;
+- nested type aliases use the same list formatter; and
+- the declaration header name and type-parameter list form one attachment
+  group so the formatter cannot emit `def f [T]`.
+
+Acceptance fixtures are the five current `type_params` mismatches plus:
+
+- nested generic declarations;
+- one type parameter;
+- trailing comma;
+- multiline bound/default;
+- variadic plus non-variadic parameters; and
+- function, class, and alias owners.
+
+##### Cross-family document-IR work
+
+All three families use the same bracket group primitive. Add:
+
+```rust
+format_bracketed_list(open, items, close, options)
+format_attached_bracketed_list(owner, list)
+format_statement_tuple(keyword, list, context)
+```
+
+The list builder must own:
+
+- opening/closing delimiters;
+- comma and trailing-comma behavior;
+- soft lines and indentation;
+- comments between item and comma;
+- `if_break` separators; and
+- flat versus expanded measurement.
+
+Strings differ by using literal parts rather than comma items, but formatted
+replacement fields still call the same group renderer for parenthesized or
+multiline expressions.
+
+##### Migration and commit order
+
+1. **Target/list typed CST**
+   - add `TargetList`;
+   - migrate assignment, for, del, return, and comprehensions;
+   - migrate AST target lowering and LSP target extraction;
+   - add CST inspector output;
+   - land formatter target-list rule.
+
+2. **PEP 695 typed fields**
+   - enrich `TypeParam`/`TypeParamList`;
+   - migrate AST type-param lowering;
+   - land compact attached list formatting and overflow;
+   - verify all five PEP 695 mismatch fixtures.
+
+3. **Plain string metadata and adjacent parts**
+   - add shared lexical metadata views;
+   - format quote/prefix and parenthesis rules;
+   - migrate AST `lower_string` and `lower_string_concat`;
+   - verify plain-string and adjacent-string fixtures.
+
+4. **Formatted-string fields**
+   - expose debug/conversion/spec nodes;
+   - migrate AST and LSP formatted ranges;
+   - add replacement-expression and conversion formatting;
+   - verify all f-string/t-string fixtures.
+
+5. **Final differential gate**
+   - run all 32 focused fixtures against Ruff 0.17;
+   - compare AST semantics before/after;
+   - run LSP semantic-token ranges;
+   - run the full 159-file Python corpus for parse and idempotence.
+
+Commit parser shape, AST/LSP migration, and formatter behavior separately at
+each step so a CST change can be reviewed without formatter churn.
+
 ### 7.5 Semantic preservation
 
 For Python-only sources:
