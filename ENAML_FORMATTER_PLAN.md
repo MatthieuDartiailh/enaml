@@ -449,7 +449,184 @@ This work is syntax tooling, not AST lowering. It must preserve every token and
 trivia item in the Rowan tree. Semantic AST construction remains in
 `crates/enaml-ast`.
 
-#### 7.4.1 CST API source of truth
+#### 7.4.1 Rebase and integration prerequisite
+
+Rebase the formatter branch onto `lsp-milestone-4` before adding the generated
+CST API. This is preferable to developing the facade in parallel for four
+reasons:
+
+1. The LSP already has the strongest syntax-query test surface. Its
+   `syntax.rs`, `queries.rs`, symbol table, completion, hover, signature, and
+   selection providers exercise names, fields, parameters, bindings, targets,
+   and source ranges much more broadly than the formatter's current tests.
+2. The LSP branch already introduced a typed-syntax-facade milestone, but the
+   implementation is still an LSP-owned wrapper over positional traversal.
+   Moving this facade rather than creating another one avoids a third
+   representation.
+3. The AST converter and LSP currently duplicate name, parameter, range,
+   target, and expression-child discovery. A post-LSP rebase makes it possible
+   to migrate all three consumers in one dependency graph.
+4. Future LSP formatting can call the formatter crate directly once both live
+   on the same workspace and use the same syntax and range types.
+
+The formatter's existing history can remain reviewable during the rebase:
+replay the small formatter commits in their current order, resolving the shared
+workspace and CI files as integration-only commits.
+
+Expected rebase integration conflicts:
+
+- `Cargo.toml`: retain both `enaml-lsp` and `enaml-formatter`;
+- `Cargo.lock`: regenerate once after the workspace resolves;
+- `.github/workflows/ci.yml`: retain the LSP, Python, Rust, Ruff, and formatter
+  checks;
+- `test_requirements.txt`: retain Ruff 0.17.0 and the existing Python/LSP test
+  dependencies;
+- parser slice coverage: replay the formatter's omitted-slice parser fix on
+  top of the LSP parser; and
+- formatter plan documentation: retain the LSP architecture links and append
+  formatter/CST sections.
+
+The rebase is complete only after:
+
+```console
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+cargo test -p enaml-formatter
+python -m pytest tests/lsp -q
+```
+
+#### 7.4.2 Shared ownership boundaries
+
+The proposed structure should not move all of `enaml-lsp/src/syntax.rs` into a
+new crate. Split it according to responsibility.
+
+| Capability | Owner after migration | Rationale |
+| --- | --- | --- |
+| `SyntaxKind`, Rowan language, typed node wrappers, node unions | `enaml-syntax` | Parser, AST, LSP, and formatter all consume the same concrete syntax |
+| Generated `Expr`, `Stmt`, `Pattern`, `Target`, and `Argument` unions | `enaml-syntax` | Replaces AST `is_expression_kind` and LSP/formatter kind lists |
+| Named declaration fields, parameter fields, operator/RHS fields, body fields | `enaml-syntax` | These are syntactic facts, not editor or AST policy |
+| Delimited separated-list traversal and trailing-comma state | `enaml-syntax` | Shared by all consumers and generated from node fields |
+| Trivia indexing, comment position, and syntax-level comment owner | `enaml-syntax` | Formatter, LSP folding/selection, and semantic tokens need the same boundary model |
+| Lossless CST dump, typed field dump, and structural diff | `enaml-parser` / `enaml-syntax` | Debugging belongs with parser results and typed traversal |
+| Source line index and offset/range conversion core | new small `enaml-source` crate | Avoids duplicated line logic in AST and LSP |
+| Python AST conversion and semantic validation | `enaml-ast` | Produces Python-specific AST semantics and locations |
+| Enaml/Python symbol classification, scope ownership, resolution | `enaml-lsp` | Editor semantics, dynamic-scope and project-index policy |
+| `OwnedSyntaxRecord`, pointers, fingerprints, and Salsa records | `enaml-lsp` | Snapshot identity and caching are LSP-specific |
+| Formatter document IR and layout choices | `enaml-formatter` | Layout policy is neither parser nor semantic-analysis policy |
+| Source encoding decode/encode | `enaml-lexer` | Existing Python encoding and BOM policy already lives there |
+
+The LSP helpers to migrate into typed CST access are:
+
+- `direct_name`;
+- `direct_parameter_names`;
+- `child_name`;
+- `explicit_child_id`;
+- `enaml_name`;
+- `attached_enaml_id`;
+- `enaml_base_name_ranges`;
+- `binding_lhs`;
+- `bound_target_names`;
+- `storage_kind`; and
+- the token/kind checks used for import names and binding operator/RHS ranges.
+
+They should not move as text-scanning functions. Each is replaced by a generated
+field accessor on the relevant typed node:
+
+```rust
+let declaration = EnamlDef::cast(node)?;
+let name = declaration.name()?;
+let base = declaration.base()?;
+let binding = Binding::cast(node)?;
+let target = binding.target()?;
+let operator = binding.operator()?;
+let rhs = binding.rhs()?;
+```
+
+The following LSP concepts stay in `enaml-lsp`:
+
+- `OwnedSyntaxKind`;
+- `OwnedSyntaxRecord`;
+- `OwnedSyntaxPointer`;
+- source fingerprints and generation checks;
+- declaration/query records;
+- symbol scopes and resolution;
+- document/project symbols;
+- parent/ancestor requirements; and
+- Salsa and protocol integration.
+
+These structures may be built from typed CST nodes, but they represent editor
+semantics and must not become dependencies of the AST converter or formatter.
+
+#### 7.4.3 AST converter migration
+
+The AST converter should become a major user of the generated CST API rather
+than receiving a separate navigation framework.
+
+Replace:
+
+- its `is_expression_kind` predicate with a generated `Expr::cast`;
+- direct function/class name token scans with declaration name accessors;
+- `lower_arguments` token-state reconstruction with typed
+  `ParamList`/`Param` variants;
+- class/call pending `*` and `**` reconstruction with typed argument items;
+- match pattern text extraction and reparsing with recursive typed pattern
+  nodes;
+- f-string debug-prefix and format-spec token scans with typed literal fields;
+- target child discovery with typed `Target` and `TargetList`;
+- Enaml storage/child/binding token scans with generated Enaml node accessors;
+  and
+- its private `LineIndex` and trivia-exclusion logic with `enaml-source`.
+
+AST lowering remains responsible for:
+
+- `ast`/`enaml_ast` constructor selection;
+- literal decoding and value validation;
+- Python `Load`/`Store` context;
+- host-version behavior;
+- legal-target validation; and
+- conversion of concrete syntax into semantic AST nodes.
+
+This split is important: the typed CST is shared, but the AST conversion is
+not itself a general syntax facade. The formatter must not depend on PyO3 or
+create Python AST values.
+
+#### 7.4.4 Shared source map
+
+Extract a single `enaml-source` line/range primitive from:
+
+- the AST converter's private line index; and
+- the LSP branch's `LineIndex`.
+
+The core API should be:
+
+```rust
+pub struct SourceMap {
+    text: String,
+    line_starts: Vec<usize>,
+}
+
+impl SourceMap {
+    pub fn offset_to_line_column(&self, offset: usize) -> LineColumn;
+    pub fn offset_to_utf16_position(&self, offset: usize) -> Utf16Position;
+    pub fn range_to_line_byte_columns(
+        &self,
+        range: TextRange,
+    ) -> LineByteRange;
+    pub fn range_to_utf16(&self, range: TextRange) -> Utf16Range;
+    pub fn semantic_range(&self, node: &SyntaxNode) -> TextRange;
+}
+```
+
+The Python AST uses UTF-8 byte columns; LSP uses UTF-16 code units. Both views
+must be derived from the same line starts and CRLF rules, so Unicode and line
+ending behavior cannot drift.
+
+`semantic_range` ignores syntax trivia and should be shared by AST and syntax
+debugging. Formatter edits can continue to use raw `TextRange`, while LSP
+position conversion remains the UTF-16 adapter.
+
+#### 7.4.5 CST API source of truth
 
 Add a machine-readable syntax specification, for example
 `crates/enaml-syntax/syntax_nodes.toml`, plus a small `cargo xtask syntax`
@@ -523,7 +700,7 @@ Do not expose an accessor whose implementation searches by incidental child
 position. If a parser node cannot describe a field unambiguously, the parser
 shape must be improved first.
 
-#### 7.4.2 List and field primitives
+#### 7.4.6 List and field primitives
 
 Add a shared `AstSeparatedList<T>` abstraction:
 
@@ -559,7 +736,7 @@ trailing-comma state. In particular:
 Add tests for empty lists, singleton lists, singleton tuples, empty trailing
 commas, comments, multiline lists, and missing delimiters in invalid syntax.
 
-#### 7.4.3 Parser-shape improvements required by formatter work
+#### 7.4.7 Parser-shape improvements required by formatter work
 
 Implement these changes in small parser commits. Each commit adds both a CST
 snapshot and typed-accessor tests.
@@ -714,7 +891,7 @@ Ownership is resolved using typed suite and clause boundaries:
 The formatter must not infer ownership merely from the immediately previous
 token.
 
-#### 7.4.4 CST inspection tools
+#### 7.4.8 CST inspection tools
 
 Add `crates/enaml-parser/src/bin/enaml-cst.rs` and retain `validate_rule` for
 grammar debugging.
@@ -743,7 +920,7 @@ Supported output:
 than only `SyntaxKind`s. A formatter rule is not ready for review until the
 corresponding `--typed` output makes every decision input obvious.
 
-#### 7.4.5 CST generation and invariant tests
+#### 7.4.9 CST generation and invariant tests
 
 Add these checks:
 
@@ -780,7 +957,7 @@ For a new parser node, the review checklist is:
 - invalid recovery still terminates and preserves text; and
 - the formatter can make its rule without a raw-child-position scan.
 
-#### 7.4.6 Formatter migration workflow
+#### 7.4.10 Shared consumer migration workflow
 
 Once the tooling exists, implement one node family at a time:
 
@@ -804,7 +981,11 @@ Once the tooling exists, implement one node family at a time:
    - one CST snapshot; and
    - one Ruff differential fixture.
 
-6. Implement the formatter rule against generated accessors:
+6. Migrate the corresponding LSP extractor and AST-lowering traversal before
+   the formatter where that node is already consumed by them. The LSP's broad
+   provider tests and the AST's semantic tests then act as compatibility gates
+   for the shared accessor.
+7. Implement the formatter rule against generated accessors:
 
    ```rust
    let params = function.type_parameters()?;
@@ -818,7 +999,7 @@ Once the tooling exists, implement one node family at a time:
    children().nth(2).unwrap()
    ```
 
-7. Run:
+8. Run:
 
    ```console
    cargo test -p enaml-parser
@@ -827,45 +1008,72 @@ Once the tooling exists, implement one node family at a time:
    cargo test -p enaml-formatter --test ruff_compat
    ```
 
-8. Use the corpus report to identify which fixture count moved from mismatch
+9. Use the corpus report to identify which fixture count moved from mismatch
    to exact, then commit the parser shape and formatter rule separately when
    practical.
 
-#### 7.4.7 Delivery order
+#### 7.4.11 Delivery order
 
-1. **Typed CST foundation**
+1. **Rebase on the LSP branch**
+   - replay formatter commits on `lsp-milestone-4`;
+   - resolve workspace, CI, and lockfile integration;
+   - run LSP and formatter suites together.
+
+2. **Extract shared source indexing**
+   - create `enaml-source`;
+   - migrate AST and LSP line/range conversion;
+   - retain Python-byte and LSP-UTF-16 adapters.
+
+3. **Typed CST foundation**
    - syntax specification;
    - generated wrappers;
+   - generated expression/statement/pattern unions;
    - `AstSeparatedList`;
    - inspector;
    - CI generation check.
 
-2. **Comment and suite ownership**
+4. **Migrate the LSP syntax facade first**
+   - replace `enaml-lsp/src/syntax.rs` scanners with generated accessors;
+   - keep owned records and pointer identity in LSP;
+   - add checks that no production LSP module reintroduces duplicate direct-name
+     or child-token scanners.
+
+5. **Migrate AST conversion second**
+   - replace expression-kind and direct token traversal;
+   - migrate targets, arguments, Enaml declarations, strings, and patterns;
+   - retain strict semantic lowering tests.
+
+6. **Comment and suite ownership**
    - `TriviaMap`;
    - type comments;
    - dangling comments;
    - `except*` comment boundaries.
 
-3. **Structured lists**
+7. **Structured lists**
    - arguments, with items, targets, and type parameters;
    - fixes the `with`, target, and PEP 695 mismatch families.
 
-4. **Recursive patterns**
+8. **Recursive patterns**
    - build all existing pattern node kinds;
    - fixes spacing and parentheses first, then long-list wrapping.
 
-5. **String literal structure**
+9. **String literal structure**
    - prefix/quote/body fields;
    - formatted-string replacement fields and format specs;
    - adjacent literal folding.
 
-6. **Document IR cutover**
+10. **Document IR cutover**
    - migrate the formatter from token-state output to `group`/`line` documents;
    - use the now-typed list and comment APIs to select flat or expanded output.
 
 The document IR and CST tooling are interdependent, but they should remain
 separate crates/modules. The CST APIs describe syntax; the document IR decides
 layout. This prevents parser additions from embedding Ruff policy.
+
+The same rule applies to the LSP and AST: generated syntax access is shared,
+while semantic meaning and output representation remain local to each
+consumer. A consumer-specific type must not be moved to `enaml-syntax` merely
+because two consumers need similar data.
 
 ### 7.5 Semantic preservation
 
