@@ -12,8 +12,8 @@
 2. **Byte-for-byte Ruff compatibility for standard Python**
    - For a document accepted as ordinary Python, output must match Ruff format
      with the same options.
-   - Pin one Ruff version in the test tooling; update it only in explicit,
-     reviewed changes.
+   - Pin Ruff 0.17.0 in the test tooling; update it only in explicit, reviewed
+     changes.
    - Initial option set:
      - line width: 88;
      - spaces, 4-wide indentation;
@@ -368,7 +368,73 @@ exceptions.
 The pinned Ruff executable is a **test oracle only**. It is not used by the
 production formatter or LSP.
 
-### 7.3 Semantic preservation
+### 7.3 Current Ruff 0.17 blocker analysis
+
+At the milestone-4 implementation boundary, the valid Python corpus has 159
+fixtures. The formatter is:
+
+- byte-for-byte identical to Ruff 0.17.0 for 105 fixtures;
+- parseable and idempotent but different in layout for 51
+  fixtures;
+- unable to be compared through Ruff's stdin interface for 3 Latin-1 fixtures.
+
+The remaining mismatches are grouped below by root cause rather than by file.
+
+| Count | Blocker | Representative differences |
+| --- | --- | --- |
+| 21 | Formatted-string and t-string expression formatting | Triple quote selection, conversion and format-spec spacing, multiline replacement fields, adjacent literal folding |
+| 13 | Match-pattern structure is too token-oriented | `case(...)` spacing, signed literals, tuple-pattern parentheses, redundant guard parentheses, magic trailing-comma expansion |
+| 5 | Compound target-list normalization | For/async-for and del/return target tuple normalization and parentheses |
+| 5 | PEP 695 type-parameter adjacency and wrapping | `def f[T]`, `type T[*Ts]`, variadic parameter spacing and long alias wrapping |
+| 2 | BOM policy at the Ruff differential boundary | Ruff stdin drops UTF-8 BOMs while the file-safe formatter preserves them |
+| 1 | `with` group fitting | Expand magic-trailing-comma items and remove unnecessary grouping without a magic comma |
+| 1 | Adjacent string folding and prefix normalization | Merge eligible f-string/plain-string adjacency, remove obsolete `u` prefixes |
+| 1 | Dictionary-unpack context spacing | `**k` inside dictionary comprehension |
+| 1 | Comment ownership in block/exception contexts | A trailing indented comment after an `except*` clause belongs to the enclosing block; a function type comment belongs to the suite |
+| 1 | Structured exception/call wrapping | Fit a short call while preserving comment ownership around `except*` |
+
+The dominant technical blocker is that the initial implementation is a
+stateful token printer. It can normalize local whitespace and indentation, but
+it cannot:
+
+- measure a structured group and choose flat versus expanded layout;
+- rewrite a syntactic sequence, such as adjacent string literals or redundant
+  parentheses;
+- attach comments independently of the token currently being emitted;
+- preserve and inspect tuple, match-pattern, and PEP 695 list structure during
+  rendering.
+
+Address these blockers in the following order:
+
+1. Replace the token-state printer with the planned document IR:
+   `text`, `line`, `softline`, `group`, `indent`, `line_suffix`, and
+   `if_break`. The parser remains the only syntax source.
+2. Add structured formatters for sequence-like nodes shared by calls,
+   collections, `with`, target lists, match patterns, and type parameters.
+   This provides one magic-trailing-comma and line-fitting policy.
+3. Build an explicit comment-ownership table before rendering. Type comments
+   at suite start and comments after exception clauses must be attached to
+   block owners, not to their preceding token.
+4. Build a string literal formatter that:
+   - chooses quotes and required prefixes for the full literal;
+   - recursively formats replacement-field expressions and format specs;
+   - folds adjacent compatible literals only after semantic checks.
+5. Use distinct CST-aware tuple and parenthesis rules:
+   - targets with a single trailing comma become parenthesized tuples;
+   - redundant grouping around a pattern may be removed only when the pattern
+     node proves it is semantically unnecessary;
+   - class and sequence patterns retain the required keyword spacing.
+6. Treat BOM and legacy encodings as source-I/O policy:
+   - preserve them for file-safe `--write`;
+   - retain a configurable Ruff-oracle normalization mode for byte-level
+     differential tests.
+
+The three Latin-1 fixtures are not formatter failures. Ruff 0.17.0's stdin
+formatter rejects them before formatting, while the Enaml lexer supports their
+declared Python source encodings. Differential testing for these files must use
+temporary paths or compare after lossless decoding to UTF-8.
+
+### 7.4 Semantic preservation
 
 For Python-only sources:
 
@@ -384,7 +450,7 @@ For Enaml:
 Comments and formatter suppression regions receive separate preservation checks
 because they are not represented in the semantic AST.
 
-### 7.4 Corpus tests
+### 7.5 Corpus tests
 
 Run the formatter over:
 
