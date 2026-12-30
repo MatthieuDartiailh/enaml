@@ -67,7 +67,7 @@ pub fn load_icon(
 ) -> PyResult<(Vec<u8>, (i32, i32))> {
     #[cfg(not(windows))]
     {
-        let _ = py;
+        let _ = _py;
         let _ = icon_enum;
         Ok((vec![], (-1, -1)))
     }
